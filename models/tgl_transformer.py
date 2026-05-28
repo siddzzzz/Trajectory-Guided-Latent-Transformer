@@ -74,14 +74,31 @@ class TGLDecoderBlock(nn.Module):
         self.ln_1 = nn.LayerNorm(d_model)
         self.ln_2 = nn.LayerNorm(d_model)
         
-        # Structural bias injection for trajectory
-        self.traj_proj = nn.Linear(d_model, d_model, bias=False)
+        # FiLM (AdaLN) Modulators: One for Attention, one for FFN
+        self.film_1 = nn.Linear(d_model, 2 * d_model)
+        self.film_2 = nn.Linear(d_model, 2 * d_model)
+        
+        # Initialize to zero so it begins as an identity mapping
+        nn.init.zeros_(self.film_1.weight)
+        nn.init.zeros_(self.film_1.bias)
+        nn.init.zeros_(self.film_2.weight)
+        nn.init.zeros_(self.film_2.bias)
 
     def forward(self, x: torch.Tensor, g_seq: torch.Tensor) -> torch.Tensor:
-        # Inject the structural trajectory bias directly into the residual stream
-        x = x + self.traj_proj(g_seq)
-        x = x + self.attn(self.ln_1(x))
-        x = x + self.ff(self.ln_2(x))
+        # Generate scale (gamma) and shift (beta) from the trajectory
+        gamma_1, beta_1 = self.film_1(g_seq).chunk(2, dim=-1)
+        gamma_2, beta_2 = self.film_2(g_seq).chunk(2, dim=-1)
+        
+        # 1. Modulate Attention
+        x_norm_1 = self.ln_1(x)
+        x_film_1 = x_norm_1 * (1.0 + gamma_1) + beta_1
+        x = x + self.attn(x_film_1)
+        
+        # 2. Modulate FFN
+        x_norm_2 = self.ln_2(x)
+        x_film_2 = x_norm_2 * (1.0 + gamma_2) + beta_2
+        x = x + self.ff(x_film_2)
+        
         return x
 
 class LatentPlanner(nn.Module):
@@ -208,11 +225,12 @@ class TGLTransformer(nn.Module):
         for p, p_ema in zip(self.generator.parameters(), self.generator_ema.parameters()):
             p_ema.data.mul_(decay).add_(p.data, alpha=1 - decay)
 
-    def forward(self, idx: torch.Tensor, prompt_len: int, targets: torch.Tensor = None):
+    def forward(self, idx: torch.Tensor, prompt_len: int, targets: torch.Tensor = None, ablation_mode: str = None):
         """
         idx: (B, N) - Token indices (prompt + response)
         prompt_len: The length of the prompt prefix
         targets: (B, N) - Standard LM targets
+        ablation_mode: Optional string ('zero', 'random', 'shuffle') to corrupt the trajectory
         """
         B, N = idx.shape
         device = idx.device
@@ -225,6 +243,16 @@ class TGLTransformer(nn.Module):
         
         # G: (B, K, d_model)
         G = self.planner(prompt_embeds)
+        
+        # Ablation injection
+        if ablation_mode == 'zero':
+            G = torch.zeros_like(G)
+        elif ablation_mode == 'random':
+            G = torch.randn_like(G) * G.std() + G.mean()
+        elif ablation_mode == 'shuffle':
+            for b in range(B):
+                idx_shuffle = torch.randperm(self.K)
+                G[b] = G[b, idx_shuffle, :]
         
         # 2. Build the training waypoint sequence (g_seq) and boundary targets
         L_r = N - prompt_len
