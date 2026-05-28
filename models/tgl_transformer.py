@@ -16,22 +16,18 @@ class TGLAttention(nn.Module):
         self.W_K = nn.Linear(d_model, d_model, bias=False)
         self.W_V = nn.Linear(d_model, d_model, bias=False)
         
-        self.W_KG = nn.Linear(d_model, d_model, bias=False)
-        self.W_VG = nn.Linear(d_model, d_model, bias=False)
-        
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         
         self.attn_dropout = nn.Dropout(dropout)
         self.proj_dropout = nn.Dropout(dropout)
         
-        # Standard causal mask for local keys: (1, 1, max_seq_len, max_seq_len)
+        # Standard causal mask for local keys
         self.register_buffer("bias", torch.tril(torch.ones(max_seq_len, max_seq_len))
                                      .view(1, 1, max_seq_len, max_seq_len))
 
-    def forward(self, x: torch.Tensor, g_seq: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
         x: (B, N, d_model) - Local hidden states
-        g_seq: (B, N, d_model) - Waypoint vector for each token position
         """
         B, N, C = x.shape
         
@@ -40,41 +36,20 @@ class TGLAttention(nn.Module):
         k = self.W_K(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         v = self.W_V(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         
-        # 2. Waypoint projections (B, num_heads, N, d_k)
-        k_g = self.W_KG(g_seq).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
-        v_g = self.W_VG(g_seq).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
-        
-        # 3. Local attention scores: (B, num_heads, N, N)
-        scores_local = torch.matmul(q, k.transpose(-2, -1))
-        
-        # 4. Trajectory attention scores: (B, num_heads, N, 1)
-        # Dot product of q_t and k_g_t for each token t
-        scores_traj = torch.sum(q * k_g, dim=-1, keepdim=True)
-        
-        # Mask out trajectory scores for prompt tokens (where g_seq is zero)
-        is_prompt = (g_seq.abs().sum(dim=-1, keepdim=True) == 0).unsqueeze(1) # (B, 1, N, 1)
-        scores_traj = scores_traj.masked_fill(is_prompt, float('-inf'))
-        
-        # 5. Concatenate trajectory score as prefix index 0: (B, num_heads, N, N+1)
-        scores = torch.cat([scores_traj, scores_local], dim=-1)
+        # 2. Local attention scores: (B, num_heads, N, N)
+        scores = torch.matmul(q, k.transpose(-2, -1))
         scores = scores / math.sqrt(self.d_k)
         
-        # 6. Apply causal mask (first column is global prefix waypoint - always visible)
-        prefix_mask = torch.zeros((1, 1, N, 1), device=x.device)
+        # 3. Apply causal mask
         causal_mask = self.bias[:, :, :N, :N] == 0
-        causal_mask_full = torch.cat([prefix_mask, causal_mask], dim=-1)
-        
-        scores = scores.masked_fill(causal_mask_full == 1, float('-inf'))
+        scores = scores.masked_fill(causal_mask, float('-inf'))
         
         # Softmax
         attn_weights = F.softmax(scores, dim=-1)
         attn_weights = self.attn_dropout(attn_weights)
         
-        # 7. Value aggregation
-        # Index 0 is waypoint (attn_weights[:, :, :, :1]), indices 1:N+1 are local values
-        out_local = torch.matmul(attn_weights[:, :, :, 1:], v)
-        out_traj = attn_weights[:, :, :, :1] * v_g
-        out = out_local + out_traj
+        # 4. Value aggregation
+        out = torch.matmul(attn_weights, v)
         
         # Reshape and project
         out = out.transpose(1, 2).contiguous().view(B, N, self.d_model)
@@ -98,9 +73,14 @@ class TGLDecoderBlock(nn.Module):
         self.ff = PositionwiseFeedForward(d_model, d_ff, dropout)
         self.ln_1 = nn.LayerNorm(d_model)
         self.ln_2 = nn.LayerNorm(d_model)
+        
+        # Structural bias injection for trajectory
+        self.traj_proj = nn.Linear(d_model, d_model, bias=False)
 
     def forward(self, x: torch.Tensor, g_seq: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), g_seq)
+        # Inject the structural trajectory bias directly into the residual stream
+        x = x + self.traj_proj(g_seq)
+        x = x + self.attn(self.ln_1(x))
         x = x + self.ff(self.ln_2(x))
         return x
 
@@ -269,13 +249,14 @@ class TGLTransformer(nn.Module):
         with torch.no_grad():
             _, _, hidden_states_target = self.generator_ema(idx, g_seq)
             
-        # 5. Extract chunk-level average representations from EMA hidden states
+        # 5. Extract chunk-boundary representations from EMA hidden states
         h_chunk_targets = torch.zeros(B, self.K, self.d_model, device=device)
         for k in range(self.K):
             chunk_start = prompt_len + k * C
             chunk_end = min(prompt_len + (k + 1) * C, N)
             if chunk_start < chunk_end:
-                h_chunk_targets[:, k, :] = hidden_states_target[:, chunk_start:chunk_end, :].mean(dim=1)
+                # Target the boundary token (end of the chunk)
+                h_chunk_targets[:, k, :] = hidden_states_target[:, chunk_end - 1, :]
                 
         # 6. Compute loss components if targets are provided
         loss_text = None
