@@ -205,6 +205,9 @@ class TGLTransformer(nn.Module):
         for param in self.generator_ema.parameters():
             param.requires_grad = False
             
+        # Learned null trajectory embedding for classifier-free guidance / dropout
+        self.G_null = nn.Parameter(torch.randn(1, K, d_model) * 0.02)
+            
         self.apply(self._init_weights)
         
         # Apply special scaled initialization to the residual projections, per GPT-2 paper
@@ -225,12 +228,13 @@ class TGLTransformer(nn.Module):
         for p, p_ema in zip(self.generator.parameters(), self.generator_ema.parameters()):
             p_ema.data.mul_(decay).add_(p.data, alpha=1 - decay)
 
-    def forward(self, idx: torch.Tensor, prompt_len: int, targets: torch.Tensor = None, ablation_mode: str = None):
+    def forward(self, idx: torch.Tensor, prompt_len: int, targets: torch.Tensor = None, ablation_mode: str = None, cfg_dropout: float = 0.0):
         """
         idx: (B, N) - Token indices (prompt + response)
         prompt_len: The length of the prompt prefix
         targets: (B, N) - Standard LM targets
-        ablation_mode: Optional string ('zero', 'random', 'shuffle') to corrupt the trajectory
+        ablation_mode: Optional string ('zero', 'random', 'shuffle', 'null') to corrupt the trajectory
+        cfg_dropout: The probability of applying planner dropout during training
         """
         B, N = idx.shape
         device = idx.device
@@ -244,15 +248,24 @@ class TGLTransformer(nn.Module):
         # G: (B, K, d_model)
         G = self.planner(prompt_embeds)
         
-        # Ablation injection
+        # Determine the waypoint embeddings to pass to the Generator (Classifier-Free Guidance)
         if ablation_mode == 'zero':
-            G = torch.zeros_like(G)
+            G_generator = torch.zeros_like(G)
         elif ablation_mode == 'random':
-            G = torch.randn_like(G) * G.std() + G.mean()
+            G_generator = torch.randn_like(G) * G.std() + G.mean()
         elif ablation_mode == 'shuffle':
+            G_generator = G.clone()
             for b in range(B):
                 idx_shuffle = torch.randperm(self.K)
-                G[b] = G[b, idx_shuffle, :]
+                G_generator[b] = G_generator[b, idx_shuffle, :]
+        elif ablation_mode == 'null':
+            G_generator = self.G_null.expand(B, -1, -1)
+        else:
+            if self.training and cfg_dropout > 0.0:
+                mask = (torch.rand(B, 1, 1, device=device) < cfg_dropout)
+                G_generator = torch.where(mask, self.G_null.expand(B, -1, -1), G)
+            else:
+                G_generator = G
         
         # 2. Build the training waypoint sequence (g_seq) and boundary targets
         L_r = N - prompt_len
@@ -264,7 +277,7 @@ class TGLTransformer(nn.Module):
         for t in range(prompt_len, N):
             t_resp = t - prompt_len
             k = min(t_resp // C, self.K - 1)
-            g_seq[:, t, :] = G[:, k, :]
+            g_seq[:, t, :] = G_generator[:, k, :]
             
             # Boundary calculation
             is_boundary = (t_resp == (k + 1) * C - 1) and (k < self.K - 1)
