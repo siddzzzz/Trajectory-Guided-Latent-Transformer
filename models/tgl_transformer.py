@@ -84,21 +84,26 @@ class TGLDecoderBlock(nn.Module):
         nn.init.zeros_(self.film_2.weight)
         nn.init.zeros_(self.film_2.bias)
 
-    def forward(self, x: torch.Tensor, g_seq: torch.Tensor) -> torch.Tensor:
-        # Generate scale (gamma) and shift (beta) from the trajectory
-        gamma_1, beta_1 = self.film_1(g_seq).chunk(2, dim=-1)
-        gamma_2, beta_2 = self.film_2(g_seq).chunk(2, dim=-1)
-        
-        # 1. Modulate Attention
-        x_norm_1 = self.ln_1(x)
-        x_film_1 = x_norm_1 * (1.0 + gamma_1) + beta_1
-        x = x + self.attn(x_film_1)
-        
-        # 2. Modulate FFN
-        x_norm_2 = self.ln_2(x)
-        x_film_2 = x_norm_2 * (1.0 + gamma_2) + beta_2
-        x = x + self.ff(x_film_2)
-        
+    def forward(self, x: torch.Tensor, g_seq: torch.Tensor = None) -> torch.Tensor:
+        if g_seq is not None:
+            # Generate scale (gamma) and shift (beta) from the trajectory
+            gamma_1, beta_1 = self.film_1(g_seq).chunk(2, dim=-1)
+            gamma_2, beta_2 = self.film_2(g_seq).chunk(2, dim=-1)
+            
+            # 1. Modulate Attention
+            x_norm_1 = self.ln_1(x)
+            x_film_1 = x_norm_1 * (1.0 + gamma_1) + beta_1
+            x = x + self.attn(x_film_1)
+            
+            # 2. Modulate FFN
+            x_norm_2 = self.ln_2(x)
+            x_film_2 = x_norm_2 * (1.0 + gamma_2) + beta_2
+            x = x + self.ff(x_film_2)
+        else:
+            # Unconditioned Baseline pass for lower layers
+            x = x + self.attn(self.ln_1(x))
+            x = x + self.ff(self.ln_2(x))
+            
         return x
 
 class LatentPlanner(nn.Module):
@@ -177,8 +182,14 @@ class GeneratorDecoder(nn.Module):
         x = self.embed_dropout(x)
         
         # Process decoder blocks
-        for layer in self.layers:
-            x = layer(x, g_seq)
+        num_layers = len(self.layers)
+        for i, layer in enumerate(self.layers):
+            if i >= num_layers // 2:
+                # Upper half: Conditioned by trajectory
+                x = layer(x, g_seq)
+            else:
+                # Lower half: Unconditioned syntax modeling
+                x = layer(x, g_seq=None)
             
         x_norm = self.ln_f(x)
         logits = self.lm_head(x_norm)
@@ -200,17 +211,27 @@ class TGLTransformer(nn.Module):
         # 2. Generator Decoder
         self.generator = GeneratorDecoder(vocab_size, d_model, num_heads, d_ff, num_layers, max_seq_len, dropout)
         
-        # 3. EMA Generator Decoder for forecasting stability
-        self.generator_ema = copy.deepcopy(self.generator)
-        for param in self.generator_ema.parameters():
-            param.requires_grad = False
-            
         self.apply(self._init_weights)
         
         # Apply special scaled initialization to the residual projections, per GPT-2 paper
         for pn, p in self.named_parameters():
             if pn.endswith('out_proj.weight') or pn.endswith('w_2.weight'):
                 torch.nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * num_layers))
+                
+        # CRITICAL FIX: Re-zero FiLM layers after global initialization
+        # to guarantee they start as a harmless identity mapping
+        for m in self.generator.modules():
+            if isinstance(m, TGLDecoderBlock):
+                torch.nn.init.zeros_(m.film_1.weight)
+                torch.nn.init.zeros_(m.film_1.bias)
+                torch.nn.init.zeros_(m.film_2.weight)
+                torch.nn.init.zeros_(m.film_2.bias)
+        
+        # 3. EMA Generator Decoder for forecasting stability
+        # CRITICAL FIX: Copy EMA *after* all initialization to ensure perfectly synced starting weights
+        self.generator_ema = copy.deepcopy(self.generator)
+        for param in self.generator_ema.parameters():
+            param.requires_grad = False
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
