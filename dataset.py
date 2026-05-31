@@ -38,10 +38,11 @@ class GPT2TokenizerWrapper:
         return self.tokenizer.decode(ids)
 
 class TextDataset(Dataset):
-    def __init__(self, token_ids: list[int], max_seq_len: int = 256):
+    def __init__(self, token_ids: list[int], max_seq_len: int = 256, is_train: bool = False):
         self.token_ids = token_ids
         self.max_seq_len = max_seq_len
-        # Number of non-overlapping chunks we can form
+        self.is_train = is_train
+        # Keep the exact same epoch length (number of batches) as before for a fair comparison
         self.num_chunks = len(token_ids) // max_seq_len
 
     def __len__(self):
@@ -49,8 +50,15 @@ class TextDataset(Dataset):
         return max(0, self.num_chunks - 1)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        # Step by max_seq_len to get non-overlapping blocks
-        start_idx = idx * self.max_seq_len
+        if self.is_train:
+            # Overlapping chunks: pick a completely random starting index to prevent memorization
+            # Upper bound ensures we have room for max_seq_len + 1 tokens
+            high = max(1, len(self.token_ids) - self.max_seq_len - 1)
+            start_idx = torch.randint(0, high, (1,)).item()
+        else:
+            # Non-overlapping chunks: deterministic stepping for fair validation
+            start_idx = idx * self.max_seq_len
+            
         chunk = self.token_ids[start_idx : start_idx + self.max_seq_len + 1]
         x = torch.tensor(chunk[:-1], dtype=torch.long)
         y = torch.tensor(chunk[1:], dtype=torch.long)
@@ -104,7 +112,7 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
         train_ids = token_ids[:-val_size]
         val_ids = token_ids[-val_size:]
     
-    train_dataset = TextDataset(train_ids, max_seq_len)
-    val_dataset = TextDataset(val_ids, max_seq_len)
+    train_dataset = TextDataset(train_ids, max_seq_len, is_train=True)
+    val_dataset = TextDataset(val_ids, max_seq_len, is_train=False)
     
     return train_dataset, val_dataset, tokenizer
