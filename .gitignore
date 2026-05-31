@@ -2,3 +2,7 @@ data/
 checkpoints_shakespeare/
 checkpoints/
 saving/
+plots/
+metrics_shakespeare.json
+metrics_wikitext2.json
+metrics.json
