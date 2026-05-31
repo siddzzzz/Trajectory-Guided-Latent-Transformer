@@ -1,0 +1,163 @@
+import os
+import math
+import torch
+import torch.nn.functional as F
+import argparse
+import sys
+from models import BaselineTransformer, TGLTransformer
+from dataset import get_dataset_and_tokenizer
+
+@torch.no_grad()
+def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top_k=40):
+    model.eval()
+    device = next(model.parameters()).device
+    idx = prompt_tokens.clone().to(device)
+    
+    for _ in range(max_new_tokens):
+        idx_cond = idx[:, -model.max_seq_len:]
+        logits, _ = model(idx_cond)
+        
+        logits = logits[:, -1, :] / temperature
+        if top_k is not None:
+            v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+            logits[logits < v[:, [-1]]] = -float('Inf')
+            
+        probs = F.softmax(logits, dim=-1)
+        next_token = torch.multinomial(probs, num_samples=1)
+        idx = torch.cat((idx, next_token), dim=1)
+        
+    return idx
+
+@torch.no_grad()
+def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k=40):
+    model.eval()
+    device = next(model.parameters()).device
+    idx = prompt_tokens.clone().to(device)
+    B, prompt_len = prompt_tokens.shape
+    
+    # 1. Run the Planner on prompt tokens to get waypoints G: (B, K, d_model)
+    # The planner was trained on 64 tokens. If the prompt is shorter, it might be out of distribution,
+    # but we feed it what we have.
+    prompt_embeds = model.generator.token_embed(idx)
+    pos_prompt = torch.arange(0, prompt_len, dtype=torch.long, device=device).unsqueeze(0)
+    prompt_embeds = prompt_embeds + model.generator.pos_embed(pos_prompt)
+    G = model.planner(prompt_embeds)
+    
+    # Match training exactly: Fixed C chunks
+    training_prompt_len = 64
+    L_r = model.max_seq_len - training_prompt_len
+    C = math.ceil(L_r / K)
+    
+    for step in range(max_new_tokens):
+        N = idx.size(1)
+        if N > model.max_seq_len:
+            idx_cond = idx[:, -model.max_seq_len:]
+            curr_prompt_len = max(0, prompt_len - (N - model.max_seq_len))
+        else:
+            idx_cond = idx
+            curr_prompt_len = prompt_len
+            
+        g_seq = torch.zeros(B, idx_cond.size(1), model.d_model, device=device)
+        for t in range(idx_cond.size(1)):
+            abs_t = N - idx_cond.size(1) + t
+            
+            if abs_t >= prompt_len:
+                t_resp = abs_t - prompt_len
+                k = min(t_resp // C, K - 1)
+                
+                # Apply Smooth Continuous Interpolation to match training phase
+                if k == 0:
+                    g_seq[:, t, :] = G[:, 0, :]
+                else:
+                    alpha = (t_resp - k * C) / C
+                    g_seq[:, t, :] = (1.0 - alpha) * G[:, k - 1, :] + alpha * G[:, k, :]
+                            
+        # 3. Model forward pass
+        logits, _, _ = model.generator(idx_cond, g_seq)
+        
+        last_logits = logits[:, -1, :] / temperature
+        
+        # Sample next token
+        if top_k is not None:
+            v, _ = torch.topk(last_logits, min(top_k, last_logits.size(-1)))
+            last_logits[last_logits < v[:, [-1]]] = -float('Inf')
+            
+        probs = F.softmax(last_logits, dim=-1)
+        next_token = torch.multinomial(probs, num_samples=1)
+        
+        idx = torch.cat((idx, next_token), dim=1)
+        
+    return idx
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate text using trained models")
+    parser.add_argument('--dataset', type=str, default='wikitext2')
+    parser.add_argument('--prompt', type=str, default="The early development of the novel in the United States was deeply influenced by")
+    parser.add_argument('--max_new_tokens', type=int, default=120)
+    parser.add_argument('--temperature', type=float, default=0.7)
+    parser.add_argument('--top_k', type=int, default=40)
+    
+    # Model config (must match training exactly)
+    parser.add_argument('--max_seq_len', type=int, default=256)
+    parser.add_argument('--K', type=int, default=8)
+    parser.add_argument('--d_model', type=int, default=256)
+    parser.add_argument('--num_heads', type=int, default=8)
+    parser.add_argument('--d_ff', type=int, default=1024)
+    parser.add_argument('--num_layers', type=int, default=6)
+    args = parser.parse_args()
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f"Loading tokenizer for {args.dataset}...")
+    _, _, tokenizer = get_dataset_and_tokenizer(dataset_name=args.dataset, max_seq_len=args.max_seq_len)
+    
+    prompts = [
+        "The early development of the novel in the United States was deeply influenced by",
+        "During the 19th century, the industrial revolution transformed the landscape of",
+        "In modern mathematics, the theory of relativity provides a framework for",
+        "The ancient civilizations of Mesoamerica are widely known for their",
+        "Despite initial public criticism, the new policy was eventually adopted by"
+    ]
+    
+    # Process TGL first, then Baseline
+    for m_type in ['tgl', 'baseline']:
+        print("\n" + "="*80)
+        print(f"Loading {m_type.upper()} model...")
+        print("="*80)
+        
+        if m_type == 'baseline':
+            model = BaselineTransformer(
+                vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
+                d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, dropout=0.0
+            ).to(device)
+            ckpt = os.path.join("checkpoints", args.dataset, "best_model_baseline.pt")
+        else:
+            model = TGLTransformer(
+                vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
+                d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, K=args.K, dropout=0.0
+            ).to(device)
+            ckpt = os.path.join("checkpoints", args.dataset, "best_model_tgl.pt")
+            
+        if not os.path.exists(ckpt):
+            print(f"Error: Could not find checkpoint {ckpt}")
+            continue
+            
+        checkpoint = torch.load(ckpt, map_location=device)
+        model.load_state_dict(checkpoint['model_state_dict'])
+        
+        for p_idx, prompt in enumerate(prompts):
+            print(f"\n--- Prompt {p_idx + 1}/{len(prompts)} ---")
+            print(f"PROMPT: '{prompt}'")
+            
+            prompt_tokens = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long, device=device)
+            
+            if m_type == 'baseline':
+                out = generate_baseline(model, prompt_tokens, args.max_new_tokens, args.temperature, args.top_k)
+            else:
+                out = generate_tgl(model, prompt_tokens, args.max_new_tokens, args.K, args.temperature, args.top_k)
+                
+            print(f"[{m_type.upper()} OUTPUT]")
+            print(tokenizer.decode(out[0].tolist()))
+            print("-" * 50)
+
+if __name__ == '__main__':
+    main()
