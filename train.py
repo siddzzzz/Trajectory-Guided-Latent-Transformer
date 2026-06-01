@@ -20,9 +20,13 @@ def get_gpu_memory():
 
 def save_checkpoint(model, optimizer, scaler, epoch, best_val_perp, model_type, checkpoint_dir, is_best=False):
     os.makedirs(checkpoint_dir, exist_ok=True)
+    
+    # Handle DataParallel wrapped models
+    model_state = model.module.state_dict() if hasattr(model, 'module') else model.state_dict()
+    
     state = {
         'epoch': epoch,
-        'model_state_dict': model.state_dict(),
+        'model_state_dict': model_state,
         'optimizer_state_dict': optimizer.state_dict(),
         'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
         'best_val_perp': best_val_perp
@@ -78,13 +82,17 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, mod
         with autocast(device_type='cuda' if 'cuda' in device.type else 'cpu', dtype=torch.float16):
             if model_type == 'baseline':
                 logits, loss = model(x, targets=y)
+                loss = loss.mean()
                 loss_text = loss
                 loss_fore = torch.tensor(0.0, device=device)
                 loss_bound = torch.tensor(0.0, device=device)
             else: # tgl
                 logits, G, boundary_logits, loss_text, loss_fore, loss_bound = model(x, prompt_len, targets=y)
-                # Combine losses: Text Loss + lambda_fore * Fore Loss + lambda_bound * Bound Loss
-                loss = loss_text + 0.1 * loss_fore + 0.05 * loss_bound
+                loss_text = loss_text.mean()
+                loss_fore = loss_fore.mean()
+                loss_bound = loss_bound.mean()
+                # Combine losses
+                loss = loss_text + args.lambda_fore * loss_fore + args.lambda_bound * loss_bound
             
             # Scale loss for gradient accumulation
             loss = loss / accumulate_steps
@@ -115,7 +123,8 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, mod
             optimizer.zero_grad(set_to_none=True)
             scheduler.step() # Step learning rate decay per optimizer step
             if model_type == 'tgl':
-                model.update_ema() # Stable target network update
+                actual_model = model.module if hasattr(model, 'module') else model
+                actual_model.update_ema() # Stable target network update
                 
         # Logging every 10 steps
         if step % 10 == 0:
@@ -161,10 +170,12 @@ def evaluate_model(model, dataloader, device, model_type, prompt_len):
         
         if model_type == 'baseline':
             _, loss = model(x, targets=y)
-            loss_text = loss
+            loss_text = loss.mean()
         else: # tgl
             _, _, _, loss_text, _, _ = model(x, prompt_len, targets=y)
-            loss = loss_text
+            loss_text = loss_text.mean()
+            
+        loss = loss_text
             
         total_loss += loss.item()
         total_loss_text += loss_text.item()
@@ -240,6 +251,11 @@ def main(args):
         start_epoch, best_val_perp = load_checkpoint(
             model, optimizer, scaler, args.model_type, checkpoint_dir
         )
+        
+    # Wrap model in DataParallel AFTER loading checkpoint
+    if torch.cuda.device_count() > 1:
+        print(f"\n[Parallel] Utilizing {torch.cuda.device_count()} GPUs for training!\n")
+        model = nn.DataParallel(model)
         
     # 2. Cosine Learning Rate Scheduler with Linear Warmup (10% warmup steps, cosine decay to 10% of max LR)
     steps_per_epoch = math.ceil(len(train_loader) / args.accumulate_steps)
@@ -332,7 +348,7 @@ def main(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="TGL-Transformer Training Pipeline")
     parser.add_argument('--model_type', type=str, required=True, choices=['baseline', 'tgl'])
-    parser.add_argument('--dataset', type=str, default='shakespeare', choices=['shakespeare', 'wikitext2'])
+    parser.add_argument('--dataset', type=str, default='shakespeare')
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--batch_size', type=int, default=16)
     parser.add_argument('--accumulate_steps', type=int, default=4)
@@ -350,5 +366,7 @@ if __name__ == '__main__':
     parser.add_argument('--metrics_file', type=str, default='metrics.json')
     parser.add_argument('--force_char_tokenizer', action='store_true')
     
+    parser.add_argument('--lambda_fore', type=float, default=0.1, help="Weight for forecasting loss")
+    parser.add_argument('--lambda_bound', type=float, default=0.05, help="Weight for boundary loss")
     args = parser.parse_args()
     main(args)

@@ -26,9 +26,12 @@ class CharTokenizer:
 class GPT2TokenizerWrapper:
     """Wrapper around HuggingFace GPT2 tokenizer to present uniform API."""
     def __init__(self):
-        from transformers import GPT2Tokenizer
+        try:
+            from transformers import GPT2TokenizerFast as TokenizerClass
+        except ImportError:
+            from transformers import GPT2Tokenizer as TokenizerClass
         # Load local or download
-        self.tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
+        self.tokenizer = TokenizerClass.from_pretrained("gpt2")
         self.vocab_size = self.tokenizer.vocab_size
 
     def encode(self, text: str) -> list[int]:
@@ -72,11 +75,26 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
     filepath = os.path.join("data", f"{dataset_name}.txt")
     
     if not os.path.exists(filepath):
-        url = DATASETS.get(dataset_name, DATASETS["shakespeare"])
-        print(f"Downloading dataset from {url} to {filepath}...")
-        urllib.request.urlretrieve(url, filepath)
-        print("Download complete.")
-        
+        if dataset_name == "wikitext103":
+            try:
+                from datasets import load_dataset
+                print("Downloading wikitext-103 via HuggingFace datasets...")
+                hf_dataset = load_dataset("wikitext", "wikitext-103-raw-v1", split="train")
+                text = "\n".join(hf_dataset["text"])
+                with open(filepath, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print("Download and text extraction complete.")
+            except ImportError:
+                raise ImportError("Please install 'datasets' library to download wikitext103 (pip install datasets)")
+        else:
+            url = DATASETS.get(dataset_name)
+            if not url:
+                raise ValueError(f"Unknown dataset: {dataset_name}")
+                
+            print(f"Downloading dataset from {url}...")
+            urllib.request.urlretrieve(url, filepath)
+            print("Download complete.")
+            
     with open(filepath, "r", encoding="utf-8") as f:
         text = f.read()
         
@@ -96,9 +114,24 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
         tokenizer = CharTokenizer(text)
         print(f"Vocab size: {tokenizer.vocab_size}.")
         
-    print("Tokenizing entire dataset (this may take a few moments)...")
-    token_ids = tokenizer.encode(text)
-    print(f"Dataset tokenization complete. Total tokens: {len(token_ids)}")
+    print("Tokenizing entire dataset in chunks to prevent memory spikes...")
+    import io
+    token_ids = []
+    
+    # Add a progress bar so we can see it working
+    try:
+        from tqdm import tqdm
+        total_lines = text.count('\n') + 1
+        line_iterator = tqdm(io.StringIO(text), total=total_lines, desc="Tokenizing WikiText-103")
+    except ImportError:
+        line_iterator = io.StringIO(text)
+        
+    # io.StringIO yields lines without duplicating the massive string in memory
+    for line in line_iterator:
+        if line:
+            token_ids.extend(tokenizer.encode(line))
+            
+    print(f"\nDataset tokenization complete. Total tokens: {len(token_ids)}")
     
     # Train/Val split with guard for short datasets
     n = len(token_ids)
