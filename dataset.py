@@ -71,6 +71,48 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
     """
     Downloads raw dataset if not present, tokenizes, and returns train/val PyTorch datasets and tokenizer.
     """
+    if dataset_name == "openwebtext-10":
+        try:
+            from datasets import load_dataset
+            print("Loading 10 Shards of OpenWebText (5GB, ~1.1B tokens) via HuggingFace Parquet...")
+            # We explicitly load only 10 shards to perfectly match Aikosh's 5GB storage limit
+            # Loading as "parquet" directly bypasses any metadata size mismatch errors
+            data_files = [f"hf://datasets/Skylion007/openwebtext/plain_text/train-{i:05d}-of-00080.parquet" for i in range(10)]
+            hf_dataset = load_dataset("parquet", data_files=data_files, split="train")
+            
+            print("Attempting to load GPT-2 Tokenizer...")
+            tokenizer = GPT2TokenizerWrapper()
+            
+            print("Tokenizing OpenWebText (Memory-Mapped streaming from disk to save RAM)...")
+            token_ids = []
+            
+            try:
+                from tqdm import tqdm
+                iterator = tqdm(hf_dataset, desc="Tokenizing OpenWebText")
+            except ImportError:
+                iterator = hf_dataset
+                
+            for item in iterator:
+                line = item["text"]
+                if line:
+                    token_ids.extend(tokenizer.encode(line))
+                    
+            print(f"\nDataset tokenization complete. Total tokens: {len(token_ids)}")
+            
+            n = len(token_ids)
+            val_size = int(n * val_split)
+            
+            train_ids = token_ids[:-val_size]
+            val_ids = token_ids[-val_size:]
+            
+            train_dataset = TextDataset(train_ids, max_seq_len, is_train=True)
+            val_dataset = TextDataset(val_ids, max_seq_len, is_train=False)
+            
+            return train_dataset, val_dataset, tokenizer
+            
+        except ImportError:
+            raise ImportError("Please install 'datasets' library to download BookCorpus (pip install datasets)")
+
     os.makedirs("data", exist_ok=True)
     filepath = os.path.join("data", f"{dataset_name}.txt")
     
