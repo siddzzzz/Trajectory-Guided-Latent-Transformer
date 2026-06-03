@@ -73,31 +73,72 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
     """
     if dataset_name == "openwebtext-10":
         try:
+            import numpy as np
+            # pyrefly: ignore [missing-import]
             from datasets import load_dataset
-            print("Loading 10 Shards of OpenWebText (5GB, ~1.1B tokens) via HuggingFace Parquet...")
-            # We explicitly load only 10 shards to perfectly match Aikosh's 5GB storage limit
-            # Loading as "parquet" directly bypasses any metadata size mismatch errors
-            data_files = [f"hf://datasets/Skylion007/openwebtext/plain_text/train-{i:05d}-of-00080.parquet" for i in range(10)]
-            hf_dataset = load_dataset("parquet", data_files=data_files, split="train")
+            
+            os.makedirs("data", exist_ok=True)
+            bin_path = os.path.join("data", "openwebtext-10.bin")
             
             print("Attempting to load GPT-2 Tokenizer...")
             tokenizer = GPT2TokenizerWrapper()
             
-            print("Tokenizing OpenWebText (Memory-Mapped streaming from disk to save RAM)...")
-            token_ids = []
-            
-            try:
-                from tqdm import tqdm
-                iterator = tqdm(hf_dataset, desc="Tokenizing OpenWebText")
-            except ImportError:
-                iterator = hf_dataset
+            if os.path.exists(bin_path):
+                print(f"Loading cached tokenized OpenWebText from {bin_path}...")
+                token_ids = np.memmap(bin_path, dtype=np.uint16, mode='r')
+                print(f"Loaded {len(token_ids):,} tokens successfully from cache.")
+            else:
+                print("Loading 10 Shards of OpenWebText (5GB, ~1.1B tokens) via HuggingFace Parquet...")
+                # We explicitly load only 10 shards to perfectly match Aikosh's 5GB storage limit
+                # Loading as "parquet" directly bypasses any metadata size mismatch errors
+                data_files = [f"hf://datasets/Skylion007/openwebtext/plain_text/train-{i:05d}-of-00080.parquet" for i in range(10)]
+                hf_dataset = load_dataset("parquet", data_files=data_files, split="train")
                 
-            for item in iterator:
-                line = item["text"]
-                if line:
-                    token_ids.extend(tokenizer.encode(line))
+                print("Tokenizing OpenWebText with fast HuggingFace dataset mapping...")
+                
+                # Determine number of processes for tokenization
+                try:
+                    num_proc = min(4, os.cpu_count() or 1)
+                except Exception:
+                    num_proc = 1
+                
+                def tokenize_function(examples):
+                    batch_outputs = tokenizer.tokenizer(examples["text"], truncation=False, add_special_tokens=False)
+                    return {"input_ids": batch_outputs["input_ids"]}
+                
+                tokenized_dataset = hf_dataset.map(
+                    tokenize_function,
+                    batched=True,
+                    batch_size=1000,
+                    remove_columns=["text"],
+                    num_proc=num_proc,
+                    desc="Tokenizing OpenWebText batches"
+                )
+                
+                print("Writing tokenized IDs to binary cache file (Zero-RAM stream)...")
+                with open(bin_path, "wb") as f:
+                    try:
+                        from tqdm import tqdm
+                        batch_iterator = tqdm(tokenized_dataset, desc="Writing to binary file")
+                    except ImportError:
+                        batch_iterator = tokenized_dataset
+                        
+                    write_buffer = []
+                    buffer_limit = 1000000  # Write every 1M tokens to disk
                     
-            print(f"\nDataset tokenization complete. Total tokens: {len(token_ids)}")
+                    for item in batch_iterator:
+                        write_buffer.extend(item["input_ids"])
+                        if len(write_buffer) >= buffer_limit:
+                            arr = np.array(write_buffer, dtype=np.uint16)
+                            f.write(arr.tobytes())
+                            write_buffer = []
+                            
+                    if write_buffer:
+                        arr = np.array(write_buffer, dtype=np.uint16)
+                        f.write(arr.tobytes())
+                
+                token_ids = np.memmap(bin_path, dtype=np.uint16, mode='r')
+                print(f"\nDataset tokenization complete. Total tokens: {len(token_ids):,}")
             
             n = len(token_ids)
             val_size = int(n * val_split)
@@ -110,8 +151,8 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
             
             return train_dataset, val_dataset, tokenizer
             
-        except ImportError:
-            raise ImportError("Please install 'datasets' library to download BookCorpus (pip install datasets)")
+        except ImportError as e:
+            raise ImportError(f"Please install 'datasets' and 'tqdm' libraries to load OpenWebText: {e}")
 
     os.makedirs("data", exist_ok=True)
     filepath = os.path.join("data", f"{dataset_name}.txt")
@@ -119,9 +160,10 @@ def get_dataset_and_tokenizer(dataset_name: str = "shakespeare", max_seq_len: in
     if not os.path.exists(filepath):
         if dataset_name == "wikitext103":
             try:
+                # pyrefly: ignore [missing-import]
                 from datasets import load_dataset
                 print("Downloading wikitext-103 via HuggingFace datasets...")
-                hf_dataset = load_dataset("wikitext", "wikitext-103-raw-v1", split="train")
+                hf_dataset = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")
                 text = "\n".join(hf_dataset["text"])
                 with open(filepath, "w", encoding="utf-8") as f:
                     f.write(text)
