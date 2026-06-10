@@ -31,18 +31,21 @@ class CausalSelfAttention(nn.Module):
         k = self.W_K(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         v = self.W_V(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         
-        # Calculate raw attention scores
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
-        
-        # Apply causal mask (bias is Tril)
-        scores = scores.masked_fill(self.bias[:, :, :N, :N] == 0, float('-inf'))
-        
-        # Softmax and dropout
-        attn_weights = F.softmax(scores, dim=-1)
-        attn_weights = self.attn_dropout(attn_weights)
-        
-        # Value aggregation
-        out = torch.matmul(attn_weights, v)
+        # FlashAttention-2 (Hardware Accelerated)
+        if hasattr(F, 'scaled_dot_product_attention'):
+            out = F.scaled_dot_product_attention(
+                q, k, v, 
+                attn_mask=None, 
+                dropout_p=self.attn_dropout.p if self.training else 0.0, 
+                is_causal=True
+            )
+        else:
+            # Fallback for older PyTorch versions
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
+            scores = scores.masked_fill(self.bias[:, :, :N, :N] == 0, float('-inf'))
+            attn_weights = F.softmax(scores, dim=-1)
+            attn_weights = self.attn_dropout(attn_weights)
+            out = torch.matmul(attn_weights, v)
         
         # Concatenate heads and project output
         out = out.transpose(1, 2).contiguous().view(B, N, self.d_model)
