@@ -6,11 +6,41 @@ import math
 import argparse
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 from torch.amp import GradScaler, autocast
 
 from models import BaselineTransformer, TGLTransformer
 from dataset import get_dataset_and_tokenizer
+
+class ResumableRandomSampler(Sampler):
+    def __init__(self, data_source, start_step=0, batch_size=1, drop_last=True):
+        super().__init__()
+        self.data_source = data_source
+        self.start_step = start_step
+        self.batch_size = batch_size
+        self.drop_last = drop_last
+        
+    def __iter__(self):
+        n = len(self.data_source)
+        indices = torch.randperm(n).tolist()
+        
+        if self.drop_last:
+            indices = indices[:(n // self.batch_size) * self.batch_size]
+            
+        if self.start_step > 0:
+            skip_indices_count = self.start_step * self.batch_size
+            if skip_indices_count < len(indices):
+                indices = indices[skip_indices_count:]
+            else:
+                indices = []
+            
+        return iter(indices)
+        
+    def __len__(self):
+        n = len(self.data_source)
+        total_batches = n // self.batch_size if self.drop_last else math.ceil(n / self.batch_size)
+        remaining_batches = max(0, total_batches - self.start_step)
+        return remaining_batches * self.batch_size
 
 def get_gpu_memory():
     """Returns current peak GPU memory in GB."""
@@ -21,25 +51,33 @@ def get_gpu_memory():
 def save_checkpoint(model, optimizer, scaler, epoch, best_val_perp, model_type, checkpoint_dir, is_best=False):
     os.makedirs(checkpoint_dir, exist_ok=True)
     
-    # Handle DataParallel wrapped models
-    model_state = model.module.state_dict() if hasattr(model, 'module') else model.state_dict()
+    # Handle DataParallel and torch.compile wrapped models
+    actual_model = model.module if hasattr(model, 'module') else model
+    if hasattr(actual_model, '_orig_mod'):
+        actual_model = actual_model._orig_mod
+    model_state = actual_model.state_dict()
     
     state = {
         'epoch': epoch,
+        'step': -1, # indicates end of epoch
         'model_state_dict': model_state,
         'optimizer_state_dict': optimizer.state_dict(),
         'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
         'best_val_perp': best_val_perp
     }
     
-    # Save latest
+    # Save latest atomically to prevent corruption on interruption
     latest_path = os.path.join(checkpoint_dir, f"latest_checkpoint_{model_type}.pt")
-    torch.save(state, latest_path)
+    temp_latest_path = latest_path + ".tmp"
+    torch.save(state, temp_latest_path)
+    os.replace(temp_latest_path, latest_path)
     
-    # Save best if applicable
+    # Save best atomically if applicable
     if is_best:
         best_path = os.path.join(checkpoint_dir, f"best_model_{model_type}.pt")
-        torch.save(state, best_path)
+        temp_best_path = best_path + ".tmp"
+        torch.save(state, temp_best_path)
+        os.replace(temp_best_path, best_path)
         print(f" Saved new BEST model checkpoint to {best_path}")
 
 def load_checkpoint(model, optimizer, scaler, model_type, checkpoint_dir):
@@ -52,34 +90,62 @@ def load_checkpoint(model, optimizer, scaler, model_type, checkpoint_dir):
             optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
             if scaler is not None and checkpoint['scaler_state_dict'] is not None:
                 scaler.load_state_dict(checkpoint['scaler_state_dict'])
-            epoch = checkpoint['epoch'] + 1
+            epoch = checkpoint['epoch']
+            step = checkpoint.get('step', -1)
             best_val_perp = checkpoint['best_val_perp']
-            print(f"Resumed from epoch {epoch} (Previous Best Perplexity: {best_val_perp:.4f})")
-            return epoch, best_val_perp
+            
+            # If the checkpoint is from the end of an epoch, increment epoch and reset step
+            if step == -1:
+                epoch += 1
+                step = None
+                print(f"Resumed from completed epoch. Starting Epoch {epoch} (Previous Best Perplexity: {best_val_perp:.4f})")
+            else:
+                print(f"Resumed from intermediate step {step} of Epoch {epoch} (Previous Best Perplexity: {best_val_perp:.4f})")
+                
+            return epoch, step, best_val_perp, checkpoint
         except Exception as e:
-            print(f"\n[Warning] Checkpoint parameter/shape mismatch detected: {e}")
-            print("Ignoring incompatible checkpoint and restarting training from scratch.\n")
-            return 1, float('inf')
+            print(f"\n[Error] Failed to load checkpoint: {e}")
+            print("The checkpoint file appears to be corrupted, incomplete, or incompatible.")
+            print("If you want to start fresh, please use the --restart_fresh flag or delete the checkpoint file.")
+            print("Training aborted to prevent running with unintended random weights.\n")
+            raise e
     print("No checkpoint found. Starting from scratch.")
-    return 1, float('inf')
+    return 1, None, float('inf'), None
 
-def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, model_type, prompt_len, accumulate_steps):
+def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, model_type, prompt_len, accumulate_steps, save_every_steps=None, metrics_every_steps=1000, checkpoint_dir=None, epoch=1, best_val_perp=float('inf'), precision_mode='fp16', next_step=0, checkpoint=None, metrics_history=None, metrics_file=None, lambda_fore=0.1, lambda_bound=0.05):
     model.train()
+    
+    # Initialize or restore metrics
     total_loss = 0.0
     total_loss_text = 0.0
     total_loss_fore = 0.0
     total_loss_bound = 0.0
+    step_metrics = []
     
+    if checkpoint is not None:
+        total_loss = checkpoint.get('total_loss', 0.0)
+        total_loss_text = checkpoint.get('total_loss_text', 0.0)
+        total_loss_fore = checkpoint.get('total_loss_fore', 0.0)
+        total_loss_bound = checkpoint.get('total_loss_bound', 0.0)
+        step_metrics = checkpoint.get('step_metrics', [])
+        avg_loss = total_loss / next_step if next_step > 0 else 0.0
+        print(f"  [Resumption] Restored running loss totals (Avg Loss: {avg_loss:.4f}) and {len(step_metrics)} step metrics from checkpoint.")
+        
     start_time = time.time()
     optimizer.zero_grad(set_to_none=True)
     
-    step_metrics = []
-    
-    for step, (x, y) in enumerate(dataloader):
+    for step, (x, y) in enumerate(dataloader, start=next_step):
         x, y = x.to(device), y.to(device)
         
         # Determine training forward logic
-        with autocast(device_type='cuda' if 'cuda' in device.type else 'cpu', dtype=torch.float16):
+        if precision_mode == 'bf16':
+            dtype = torch.bfloat16
+        elif precision_mode == 'fp16':
+            dtype = torch.float16
+        else:
+            dtype = torch.float32
+            
+        with autocast(device_type='cuda' if 'cuda' in device.type else 'cpu', dtype=dtype, enabled=(precision_mode != 'fp32')):
             if model_type == 'baseline':
                 logits, loss = model(x, targets=y)
                 loss = loss.mean()
@@ -92,7 +158,7 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, mod
                 loss_fore = loss_fore.mean()
                 loss_bound = loss_bound.mean()
                 # Combine losses
-                loss = loss_text + args.lambda_fore * loss_fore + args.lambda_bound * loss_bound
+                loss = loss_text + lambda_fore * loss_fore + lambda_bound * loss_bound
             
             # Scale loss for gradient accumulation
             loss = loss / accumulate_steps
@@ -128,18 +194,29 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, mod
                 
         # Logging every 10 steps
         if step % 10 == 0:
-            current_loss = total_loss / (step + 1)
-            text_l = total_loss_text / (step + 1)
-            fore_l = total_loss_fore / (step + 1)
-            bound_l = total_loss_bound / (step + 1)
+            steps_processed = step + 1
+            current_loss = total_loss / steps_processed
+            text_l = total_loss_text / steps_processed
+            fore_l = total_loss_fore / steps_processed
+            bound_l = total_loss_bound / steps_processed
             
             gpu_mem = get_gpu_memory()
+            steps_run_this_session = step - next_step + 1
             elapsed = time.time() - start_time
-            steps_per_sec = (step + 1) / elapsed
+            steps_per_sec = steps_run_this_session / elapsed if elapsed > 0 else 0.0
             
-            print(f"  [Step {step:4d}/{len(dataloader)}] Loss: {current_loss:.4f} | "
+            print(f"  [Step {step:6d}/{len(dataloader) + next_step}] Loss: {current_loss:.4f} | "
                   f"Text: {text_l:.4f} | Fore: {fore_l:.4f} | Bound: {bound_l:.4f} | "
                   f"Speed: {steps_per_sec:.2f} steps/s | VRAM: {gpu_mem:.2f} GB")
+            
+        # Save intermediate metrics every metrics_every_steps steps
+        if metrics_every_steps is not None and (step + 1) % metrics_every_steps == 0:
+            steps_processed = step + 1
+            current_loss = total_loss / steps_processed
+            text_l = total_loss_text / steps_processed
+            fore_l = total_loss_fore / steps_processed
+            bound_l = total_loss_bound / steps_processed
+            gpu_mem = get_gpu_memory()
             
             step_metrics.append({
                 'step': step,
@@ -150,7 +227,89 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, scaler, device, mod
                 'vram_gb': gpu_mem
             })
             
-    num_steps = len(dataloader)
+            if metrics_history is not None and metrics_file is not None:
+                epoch_log = {
+                    'epoch': epoch,
+                    'model_type': model_type,
+                    'train_loss': current_loss,
+                    'train_text_loss': text_l,
+                    'train_forecasting_loss': fore_l,
+                    'train_boundary_loss': bound_l,
+                    'val_loss': None,
+                    'val_text_loss': None,
+                    'val_perplexity': None,
+                    'epoch_time_sec': time.time() - start_time,
+                    'step_metrics': step_metrics
+                }
+                # Update metrics_history in place to avoid duplicates
+                found = False
+                for idx, entry in enumerate(metrics_history):
+                    if entry.get('epoch') == epoch and entry.get('model_type') == model_type:
+                        metrics_history[idx] = epoch_log
+                        found = True
+                        break
+                if not found:
+                    metrics_history.append(epoch_log)
+                
+                # Save atomically to prevent file corruption on interruption
+                temp_metrics_file = metrics_file + ".tmp"
+                with open(temp_metrics_file, 'w') as f:
+                    json.dump(metrics_history, f, indent=4)
+                os.replace(temp_metrics_file, metrics_file)
+                print(f"  [Metrics] Saved intermediate metrics to {metrics_file} at step {step+1}")
+            
+        # Save intermediate checkpoint
+        if save_every_steps is not None and (step + 1) % save_every_steps == 0:
+            if checkpoint_dir:
+                os.makedirs(checkpoint_dir, exist_ok=True)
+                inter_path = os.path.join(checkpoint_dir, f"checkpoint_epoch{epoch}_step{step+1}_{model_type}.pt")
+                # Handle DataParallel and torch.compile wrapped models
+                actual_model = model.module if hasattr(model, 'module') else model
+                if hasattr(actual_model, '_orig_mod'):
+                    actual_model = actual_model._orig_mod
+                model_state = actual_model.state_dict()
+                state = {
+                    'epoch': epoch,
+                    'step': step,
+                    'model_state_dict': model_state,
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
+                    'best_val_perp': best_val_perp,
+                    'total_loss': total_loss,
+                    'total_loss_text': total_loss_text,
+                    'total_loss_fore': total_loss_fore,
+                    'total_loss_bound': total_loss_bound,
+                    'step_metrics': step_metrics
+                }
+                
+                # Save atomically to prevent file corruption on interruption
+                temp_inter_path = inter_path + ".tmp"
+                torch.save(state, temp_inter_path)
+                os.replace(temp_inter_path, inter_path)
+                
+                # Overwrite latest atomically
+                latest_path = os.path.join(checkpoint_dir, f"latest_checkpoint_{model_type}.pt")
+                temp_latest_path = latest_path + ".tmp"
+                torch.save(state, temp_latest_path)
+                os.replace(temp_latest_path, latest_path)
+                
+                print(f"\n  [>>> Saved intermediate checkpoint: {inter_path} and updated latest <<<]\n")
+                
+                # Clean up older intermediate checkpoints to save disk space
+                import glob
+                step_checkpoints = sorted(
+                    glob.glob(os.path.join(checkpoint_dir, f"checkpoint_epoch*_step*_{model_type}.pt")),
+                    key=lambda x: os.path.getmtime(x)
+                )
+                while len(step_checkpoints) > 2:
+                    oldest = step_checkpoints.pop(0)
+                    try:
+                        os.remove(oldest)
+                        print(f"  [Cleaned up old checkpoint file to prevent out-of-disk errors: {oldest}]")
+                    except Exception:
+                        pass
+                
+    num_steps = len(dataloader) + next_step
     return {
         'loss': total_loss / num_steps,
         'text_loss': total_loss_text / num_steps,
@@ -191,17 +350,23 @@ def evaluate_model(model, dataloader, device, model_type, prompt_len):
     }
 
 def main(args):
+    # Set random seed for reproducibility and deterministic resumption
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+        
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
-    
+    if device.type == 'cuda':
+        # Enable TensorFloat-32 (TF32) for fast float32 matrix multiplications
+        torch.set_float32_matmul_precision('high')
+        print("Enabled TensorFloat-32 (TF32) precision for matrix multiplications.")
+        
     # Load dataset
     train_dataset, val_dataset, tokenizer = get_dataset_and_tokenizer(
         dataset_name=args.dataset, max_seq_len=args.max_seq_len,
         force_char_tokenizer=args.force_char_tokenizer
     )
-    
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, drop_last=True)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
     
     # Instantiate Model
     if args.model_type == 'baseline':
@@ -239,20 +404,96 @@ def main(args):
     ]
     optimizer = torch.optim.AdamW(optim_groups, lr=args.lr)
     
-    # FP16 Grad Scaler
-    scaler = GradScaler('cuda') if device.type == 'cuda' else None
+    # Dynamic Precision Setup
+    precision_mode = args.precision
+    if precision_mode == 'bf16' and device.type == 'cuda' and not torch.cuda.is_bf16_supported():
+        print("Warning: bfloat16 is not supported on this GPU. Falling back to fp16.")
+        precision_mode = 'fp16'
+        
+    if precision_mode == 'fp16' and device.type == 'cuda':
+        scaler = GradScaler('cuda')
+    else:
+        scaler = None
+        
+    print(f"Using mixed precision mode: {precision_mode.upper()} (GradScaler is {'ENABLED' if scaler is not None else 'DISABLED'})")
     
     # Load checkpoints
     checkpoint_dir = os.path.join(args.checkpoint_dir, args.dataset)
+    os.makedirs(checkpoint_dir, exist_ok=True)
     metrics_file = f"metrics_{args.dataset}.json" if args.metrics_file == 'metrics.json' else args.metrics_file
 
-    start_epoch, best_val_perp = 1, float('inf')
+    start_epoch, last_completed_step, best_val_perp, checkpoint = 1, None, float('inf'), None
     if not args.restart_fresh:
-        start_epoch, best_val_perp = load_checkpoint(
+        start_epoch, last_completed_step, best_val_perp, checkpoint = load_checkpoint(
             model, optimizer, scaler, args.model_type, checkpoint_dir
         )
         
-    # Wrap model in DataParallel AFTER loading checkpoint
+    if args.resume_step is not None:
+        next_step = args.resume_step
+        # If we manually set resume_step, we want to stay on the epoch loaded from the checkpoint
+        try:
+            latest_path = os.path.join(checkpoint_dir, f"latest_checkpoint_{args.model_type}.pt")
+            if os.path.exists(latest_path):
+                cp = torch.load(latest_path, map_location='cpu')
+                start_epoch = cp['epoch']
+        except Exception:
+            pass
+        print(f"Manually overridden resumption step to: {next_step} (Epoch {start_epoch})")
+    else:
+        next_step = (last_completed_step + 1) if last_completed_step is not None else 0
+        
+    # Check if we can restore metrics history from the loaded checkpoint
+    checkpoint_to_pass = None
+    if checkpoint is not None:
+        checkpoint_step = checkpoint.get('step', -1)
+        if checkpoint_step != -1 and next_step == checkpoint_step + 1:
+            checkpoint_to_pass = checkpoint
+            print("  [Metrics] Matched checkpoint step. Will resume metrics and losses from checkpoint.")
+        else:
+            if checkpoint_step != -1:
+                print(f"  [Metrics] Warning: Checkpoint step ({checkpoint_step}) does not match next_step - 1 ({next_step - 1}). Starting metrics from scratch.")
+            
+    # Now build the dataloaders using the loaded checkpoint resumption state
+    pin_memory = not args.no_pin_memory and device.type == 'cuda'
+    
+    # Use ResumableRandomSampler to instantly fast-forward training batches
+    train_sampler = ResumableRandomSampler(
+        train_dataset, 
+        start_step=next_step, 
+        batch_size=args.batch_size, 
+        drop_last=True
+    )
+    
+    train_loader = DataLoader(
+        train_dataset, 
+        batch_size=args.batch_size, 
+        sampler=train_sampler,
+        num_workers=args.num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(args.num_workers > 0)
+    )
+    val_loader = DataLoader(
+        val_dataset, 
+        batch_size=args.batch_size, 
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(args.num_workers > 0)
+    )
+        
+    # Compile the model if enabled (only for single device as torch.compile is incompatible with legacy DataParallel)
+    if args.compile:
+        if torch.cuda.device_count() > 1:
+            print("\n[Warning] torch.compile() is not compatible with multi-GPU nn.DataParallel.")
+            print("To use model compilation, please restrict training to a single GPU (e.g. set CUDA_VISIBLE_DEVICES=0).")
+            print("Skipping compilation to avoid AttributeErrors and replica replication crashes.\n")
+        elif hasattr(torch, 'compile'):
+            print("Compiling model via torch.compile()... (This may take a moment on the first step)")
+            model = torch.compile(model)
+        else:
+            print("Warning: torch.compile() is not supported on this PyTorch version. Skipping compilation.")
+            
+    # Wrap model in DataParallel AFTER loading checkpoint and compilation
     if torch.cuda.device_count() > 1:
         print(f"\n[Parallel] Utilizing {torch.cuda.device_count()} GPUs for training!\n")
         model = nn.DataParallel(model)
@@ -271,11 +512,17 @@ def main(args):
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     
     # Catch up the scheduler to the correct step if resuming training
-    if start_epoch > 1:
-        steps_taken = (start_epoch - 1) * steps_per_epoch
-        steps_taken = min(steps_taken, total_steps)
-        for _ in range(steps_taken):
-            scheduler.step()
+    steps_taken = (start_epoch - 1) * steps_per_epoch
+    if next_step > 0:
+        steps_taken += next_step // args.accumulate_steps
+    steps_taken = min(steps_taken, total_steps)
+    
+    if steps_taken > 0:
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for _ in range(steps_taken):
+                scheduler.step()
         
     # Read existing metrics file if available to preserve baseline/TGL cross-model comparisons
     metrics_history = []
@@ -298,9 +545,25 @@ def main(args):
         print(f"\n--- Epoch {epoch}/{args.epochs} ---")
         epoch_start_time = time.time()
         
+        # Reset sampler start step for subsequent epochs
+        if epoch > start_epoch and hasattr(train_loader.sampler, 'start_step'):
+            train_loader.sampler.start_step = 0
+        
         train_results = train_one_epoch(
             model, train_loader, optimizer, scheduler, scaler, device, 
-            args.model_type, args.prompt_len, args.accumulate_steps
+            args.model_type, args.prompt_len, args.accumulate_steps,
+            save_every_steps=args.save_every_steps,
+            metrics_every_steps=args.metrics_every_steps,
+            checkpoint_dir=checkpoint_dir,
+            epoch=epoch,
+            best_val_perp=best_val_perp,
+            precision_mode=precision_mode,
+            next_step=next_step if epoch == start_epoch else 0,
+            checkpoint=checkpoint_to_pass if epoch == start_epoch else None,
+            metrics_history=metrics_history,
+            metrics_file=metrics_file,
+            lambda_fore=args.lambda_fore,
+            lambda_bound=args.lambda_bound
         )
         
         val_results = evaluate_model(
@@ -337,11 +600,22 @@ def main(args):
             'epoch_time_sec': epoch_time,
             'step_metrics': train_results['step_metrics']
         }
-        metrics_history.append(epoch_log)
         
-        # Save metrics to disk
-        with open(metrics_file, 'w') as f:
+        # Update metrics_history in place to avoid duplicates
+        found = False
+        for idx, entry in enumerate(metrics_history):
+            if entry.get('epoch') == epoch and entry.get('model_type') == args.model_type:
+                metrics_history[idx] = epoch_log
+                found = True
+                break
+        if not found:
+            metrics_history.append(epoch_log)
+        
+        # Save metrics to disk atomically to prevent truncation/corruption on interruption
+        temp_metrics_file = metrics_file + ".tmp"
+        with open(temp_metrics_file, 'w') as f:
             json.dump(metrics_history, f, indent=4)
+        os.replace(temp_metrics_file, metrics_file)
             
     print(f"Training for {args.model_type.upper()} completed successfully!")
 
@@ -363,8 +637,16 @@ if __name__ == '__main__':
     parser.add_argument('--num_layers', type=int, default=6)
     parser.add_argument('--restart_fresh', action='store_true')
     parser.add_argument('--checkpoint_dir', type=str, default='checkpoints')
+    parser.add_argument('--save_every_steps', type=int, default=30000, help='Save intermediate checkpoints every N steps')
+    parser.add_argument('--metrics_every_steps', type=int, default=1000, help='Log and save step-level metrics to JSON every N steps')
     parser.add_argument('--metrics_file', type=str, default='metrics.json')
     parser.add_argument('--force_char_tokenizer', action='store_true')
+    parser.add_argument('--num_workers', type=int, default=4, help='Number of DataLoader worker processes')
+    parser.add_argument('--no_pin_memory', action='store_true', help='Disable pin_memory in DataLoader')
+    parser.add_argument('--precision', type=str, default='bf16', choices=['fp32', 'fp16', 'bf16'], help='Precision mode')
+    parser.add_argument('--compile', action='store_true', help='Enable torch.compile() for accelerated execution')
+    parser.add_argument('--resume_step', type=int, default=None, help='Override the starting step when resuming from an older checkpoint')
+    parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
     
     parser.add_argument('--lambda_fore', type=float, default=0.1, help="Weight for forecasting loss")
     parser.add_argument('--lambda_bound', type=float, default=0.05, help="Weight for boundary loss")
