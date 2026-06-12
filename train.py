@@ -393,7 +393,11 @@ def main(args):
         
     # Parameter count printing
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"Initialized {args.model_type.upper()} model with {total_params:,} parameters.")
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if trainable_params != total_params:
+        print(f"Initialized {args.model_type.upper()} model with {total_params:,} total parameters ({trainable_params:,} active/trainable parameters).")
+    else:
+        print(f"Initialized {args.model_type.upper()} model with {total_params:,} parameters.")
     
     # 1. Weight Decay Exclusion (exclude biases and LayerNorm parameters from decay)
     decay_params = [p for n, p in model.named_parameters() if p.requires_grad and (p.dim() >= 2)]
