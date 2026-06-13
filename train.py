@@ -432,6 +432,11 @@ def main(args):
             model, optimizer, scaler, args.model_type, checkpoint_dir
         )
         
+        # [CRITICAL FIX] Force the optimizer to use the new command-line LR instead of the checkpoint's LR
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = args.lr
+            param_group['initial_lr'] = args.lr
+        
     if args.resume_step is not None:
         next_step = args.resume_step
         # If we manually set resume_step, we want to stay on the epoch loaded from the checkpoint
@@ -487,7 +492,9 @@ def main(args):
         
     # Compile the model if enabled (only for single device as torch.compile is incompatible with legacy DataParallel)
     if args.compile:
-        if torch.cuda.device_count() > 1:
+        if args.model_type == 'tgl':
+            print("[Info] Skipping compilation for TGL model to match original eager execution mode.")
+        elif torch.cuda.device_count() > 1:
             print("\n[Warning] torch.compile() is not compatible with multi-GPU nn.DataParallel.")
             print("To use model compilation, please restrict training to a single GPU (e.g. set CUDA_VISIBLE_DEVICES=0).")
             print("Skipping compilation to avoid AttributeErrors and replica replication crashes.\n")
