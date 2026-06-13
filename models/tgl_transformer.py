@@ -36,22 +36,20 @@ class TGLAttention(nn.Module):
         k = self.W_K(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         v = self.W_V(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         
-        # FlashAttention-2 (Hardware Accelerated)
-        if hasattr(F, 'scaled_dot_product_attention'):
-            out = F.scaled_dot_product_attention(
-                q, k, v, 
-                attn_mask=None, 
-                dropout_p=self.attn_dropout.p if self.training else 0.0, 
-                is_causal=True
-            )
-        else:
-            # Fallback for older PyTorch versions
-            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
-            causal_mask = self.bias[:, :, :N, :N] == 0
-            scores = scores.masked_fill(causal_mask, float('-inf'))
-            attn_weights = F.softmax(scores, dim=-1)
-            attn_weights = self.attn_dropout(attn_weights)
-            out = torch.matmul(attn_weights, v)
+        # 2. Local attention scores: (B, num_heads, N, N)
+        scores = torch.matmul(q, k.transpose(-2, -1))
+        scores = scores / math.sqrt(self.d_k)
+        
+        # 3. Apply causal mask
+        causal_mask = self.bias[:, :, :N, :N] == 0
+        scores = scores.masked_fill(causal_mask, float('-inf'))
+        
+        # Softmax
+        attn_weights = F.softmax(scores, dim=-1)
+        attn_weights = self.attn_dropout(attn_weights)
+        
+        # 4. Value aggregation
+        out = torch.matmul(attn_weights, v)
         
         # Reshape and project
         out = out.transpose(1, 2).contiguous().view(B, N, self.d_model)
@@ -284,32 +282,20 @@ class TGLTransformer(nn.Module):
         g_seq = torch.zeros(B, N, self.d_model, device=device)
         boundary_targets = torch.full((B, N), -1.0, device=device) # -1.0 means ignore
         
-        if L_r > 0:
-            t_resp = torch.arange(L_r, device=device)
-            k = torch.clamp(t_resp // C, max=self.K - 1)
-            alpha = (t_resp - k * C).float() / C
-            alpha = alpha.view(1, L_r, 1) # (1, L_r, 1)
+        for t in range(prompt_len, N):
+            t_resp = t - prompt_len
+            k = min(t_resp // C, self.K - 1)
             
-            # Gather G_k and G_km1
-            k_expanded = k.view(1, L_r, 1).expand(B, L_r, self.d_model)
-            G_k = torch.gather(G, 1, k_expanded)
+            # Smooth Continuous Interpolation
+            if k == 0:
+                g_seq[:, t, :] = G[:, 0, :]
+            else:
+                alpha = (t_resp - k * C) / C
+                g_seq[:, t, :] = (1.0 - alpha) * G[:, k - 1, :] + alpha * G[:, k, :]
             
-            km1 = torch.clamp(k - 1, min=0)
-            km1_expanded = km1.view(1, L_r, 1).expand(B, L_r, self.d_model)
-            G_km1 = torch.gather(G, 1, km1_expanded)
-            
-            # Apply weights:
-            # For k > 0: (1 - alpha) * G_km1 + alpha * G_k
-            # For k == 0: G_k
-            is_k_gt_zero = (k > 0).view(1, L_r, 1)
-            weight_km1 = torch.where(is_k_gt_zero, 1.0 - alpha, torch.zeros_like(alpha))
-            weight_k = torch.where(is_k_gt_zero, alpha, torch.ones_like(alpha))
-            
-            g_seq[:, prompt_len:, :] = weight_km1 * G_km1 + weight_k * G_k
-            
-            # Vectorized boundary targets
-            is_boundary = (t_resp == (k + 1) * C - 1) & (k < self.K - 1)
-            boundary_targets[:, prompt_len:] = is_boundary.float().unsqueeze(0)
+            # Boundary calculation
+            is_boundary = (t_resp == (k + 1) * C - 1) and (k < self.K - 1)
+            boundary_targets[:, t] = 1.0 if is_boundary else 0.0
             
         # 3. Forward pass through Generator
         logits, boundary_logits, hidden_states = self.generator(idx, g_seq)
@@ -318,11 +304,14 @@ class TGLTransformer(nn.Module):
         with torch.no_grad():
             _, _, hidden_states_target = self.generator_ema(idx, g_seq)
             
-        # 5. Extract chunk-boundary representations from EMA hidden states (Vectorized)
-        ks = torch.arange(self.K, device=device)
-        chunk_ends = torch.clamp(prompt_len + (ks + 1) * C, max=N)
-        idx_gather = (chunk_ends - 1).view(1, self.K, 1).expand(B, self.K, self.d_model)
-        h_chunk_targets = torch.gather(hidden_states_target, 1, idx_gather)
+        # 5. Extract chunk-boundary representations from EMA hidden states
+        h_chunk_targets = torch.zeros(B, self.K, self.d_model, device=device)
+        for k in range(self.K):
+            chunk_start = prompt_len + k * C
+            chunk_end = min(prompt_len + (k + 1) * C, N)
+            if chunk_start < chunk_end:
+                # Target the boundary token (end of the chunk)
+                h_chunk_targets[:, k, :] = hidden_states_target[:, chunk_end - 1, :]
                 
         # 6. Compute loss components if targets are provided
         loss_text = None
