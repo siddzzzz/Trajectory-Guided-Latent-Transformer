@@ -105,6 +105,8 @@ def main():
     parser.add_argument('--d_ff', type=int, default=1024)
     parser.add_argument('--num_layers', type=int, default=6)
     parser.add_argument('--experiment_name', type=str, default='', help="Subdirectory for this run to avoid overwriting (e.g. run_02)")
+    parser.add_argument('--baseline_ckpt', type=str, default=None, help="Direct path to baseline checkpoint file")
+    parser.add_argument('--tgl_ckpt', type=str, default=None, help="Direct path to tgl checkpoint file")
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -130,15 +132,21 @@ def main():
                 vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
                 d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, dropout=0.0
             ).to(device)
-            ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
-            ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_baseline.pt")
+            if args.baseline_ckpt:
+                ckpt = args.baseline_ckpt
+            else:
+                ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
+                ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_baseline.pt")
         else:
             model = TGLTransformer(
                 vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
                 d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, K=args.K, dropout=0.0
             ).to(device)
-            ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
-            ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_tgl.pt")
+            if args.tgl_ckpt:
+                ckpt = args.tgl_ckpt
+            else:
+                ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
+                ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_tgl.pt")
             
         if not os.path.exists(ckpt):
             print(f"Error: Could not find checkpoint {ckpt}")
