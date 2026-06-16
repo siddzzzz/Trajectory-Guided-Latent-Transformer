@@ -234,11 +234,7 @@ class TGLTransformerV2(nn.Module):
                 torch.nn.init.zeros_(m.film_2.weight)
                 torch.nn.init.zeros_(m.film_2.bias)
         
-        # 3. EMA Generator Decoder for forecasting stability
-        # CRITICAL FIX: Copy EMA *after* all initialization to ensure perfectly synced starting weights
-        self.generator_ema = copy.deepcopy(self.generator)
-        for param in self.generator_ema.parameters():
-            param.requires_grad = False
+        # Applying Detached Symbiosis: EMA network removed to prevent distribution shift
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -248,10 +244,7 @@ class TGLTransformerV2(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    @torch.no_grad()
-    def update_ema(self, decay=0.999):
-        for p, p_ema in zip(self.generator.parameters(), self.generator_ema.parameters()):
-            p_ema.data.mul_(decay).add_(p.data, alpha=1 - decay)
+    # EMA update removed (Detached Symbiosis)
 
     def forward(self, idx: torch.Tensor, prompt_len: int, targets: torch.Tensor = None, ablation_mode: str = None):
         """
@@ -307,19 +300,16 @@ class TGLTransformerV2(nn.Module):
         # 3. Forward pass through Generator
         logits, boundary_logits, hidden_states = self.generator(idx, g_seq)
         
-        # 4. Generate target representations using EMA target network (for contrastive loss)
-        # CRITICAL FIX: Pass g_seq=None to prevent self-fulfilling trajectory collapse
-        with torch.no_grad():
-            _, _, hidden_states_target = self.generator_ema(idx, g_seq=None)
-            
-        # 5. Extract chunk-boundary representations from EMA hidden states
+        # 4. Extract chunk-boundary representations from Generator hidden states
+        # CRITICAL FIX: Detached Symbiosis. We use the actual conditioned hidden states, but DETACHED.
+        # This forces the planner to predict real text representations without allowing the generator to cheat.
         h_chunk_targets = torch.zeros(B, self.K, self.d_model, device=device)
         for k in range(self.K):
             chunk_start = prompt_len + k * C
             chunk_end = min(prompt_len + (k + 1) * C, N)
             if chunk_start < chunk_end:
-                # Target the boundary token (end of the chunk)
-                h_chunk_targets[:, k, :] = hidden_states_target[:, chunk_end - 1, :]
+                # Target the boundary token (end of the chunk), DETACHED
+                h_chunk_targets[:, k, :] = hidden_states[:, chunk_end - 1, :].detach()
                 
         # 6. Compute loss components if targets are provided
         loss_text = None
