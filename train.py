@@ -9,7 +9,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Sampler
 from torch.amp import GradScaler, autocast
 
-from models import BaselineTransformer, TGLTransformer
+from models import BaselineTransformer, TGLTransformer, TGLTransformerV2
 from dataset import get_dataset_and_tokenizer
 
 class ResumableRandomSampler(Sampler):
@@ -379,8 +379,19 @@ def main(args):
             max_seq_len=args.max_seq_len,
             dropout=args.dropout
         ).to(device)
-    else:
+    elif args.model_type == 'tgl':
         model = TGLTransformer(
+            vocab_size=tokenizer.vocab_size,
+            d_model=args.d_model,
+            num_heads=args.num_heads,
+            d_ff=args.d_ff,
+            num_layers=args.num_layers,
+            max_seq_len=args.max_seq_len,
+            K=args.K,
+            dropout=args.dropout
+        ).to(device)
+    else:
+        model = TGLTransformerV2(
             vocab_size=tokenizer.vocab_size,
             d_model=args.d_model,
             num_heads=args.num_heads,
@@ -631,8 +642,8 @@ def main(args):
     print(f"Training for {args.model_type.upper()} completed successfully!")
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description="TGL-Transformer Training Pipeline")
-    parser.add_argument('--model_type', type=str, required=True, choices=['baseline', 'tgl'])
+    parser = argparse.ArgumentParser(description='Train Baseline, TGL, or TGL V2 Transformer')
+    parser.add_argument('--model_type', type=str, choices=['baseline', 'tgl', 'tgl_v2'], required=True)
     parser.add_argument('--dataset', type=str, default='shakespeare')
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--batch_size', type=int, default=16)
