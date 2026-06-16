@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 import argparse
 import sys
-from models import BaselineTransformer, TGLTransformer
+from models import BaselineTransformer, TGLTransformer, TGLTransformerV2
 from dataset import get_dataset_and_tokenizer
 
 @torch.no_grad()
@@ -104,9 +104,11 @@ def main():
     parser.add_argument('--num_heads', type=int, default=8)
     parser.add_argument('--d_ff', type=int, default=1024)
     parser.add_argument('--num_layers', type=int, default=6)
+    parser.add_argument('--baseline_num_layers', type=int, default=None, help="If the baseline was made deeper to match params, specify its layers here")
     parser.add_argument('--experiment_name', type=str, default='', help="Subdirectory for this run to avoid overwriting (e.g. run_02)")
     parser.add_argument('--baseline_ckpt', type=str, default=None, help="Direct path to baseline checkpoint file")
     parser.add_argument('--tgl_ckpt', type=str, default=None, help="Direct path to tgl checkpoint file")
+    parser.add_argument('--model_type', type=str, default='all', help="Which model to evaluate: baseline, tgl, tgl_v2, or all")
     args = parser.parse_args()
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -121,22 +123,34 @@ def main():
         "Despite initial public criticism, the new policy was eventually adopted by"
     ]
     
-    # Process TGL first, then Baseline
-    for m_type in ['tgl', 'baseline']:
+    # Process requested models
+    models_to_run = ['tgl_v2', 'baseline', 'tgl'] if args.model_type == 'all' else [args.model_type]
+    for m_type in models_to_run:
         print("\n" + "="*80)
         print(f"Loading {m_type.upper()} model...")
         print("="*80)
         
         if m_type == 'baseline':
+            b_layers = args.baseline_num_layers if args.baseline_num_layers is not None else args.num_layers
             model = BaselineTransformer(
                 vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
-                d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, dropout=0.0
+                d_ff=args.d_ff, num_layers=b_layers, max_seq_len=args.max_seq_len, dropout=0.0
             ).to(device)
             if args.baseline_ckpt:
                 ckpt = args.baseline_ckpt
             else:
                 ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
                 ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_baseline.pt")
+        elif m_type == 'tgl_v2':
+            model = TGLTransformerV2(
+                vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
+                d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, K=args.K, dropout=0.0
+            ).to(device)
+            if args.tgl_ckpt:
+                ckpt = args.tgl_ckpt
+            else:
+                ckpt_dir = os.path.join("checkpoints", args.experiment_name) if args.experiment_name else "checkpoints"
+                ckpt = os.path.join(ckpt_dir, args.dataset, "best_model_tgl_v2.pt")
         else:
             model = TGLTransformer(
                 vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
