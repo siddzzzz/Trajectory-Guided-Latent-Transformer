@@ -32,12 +32,26 @@ def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top
 def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k=40):
     model.eval()
     device = next(model.parameters()).device
-    idx = prompt_tokens.clone().to(device)
-    B, prompt_len = prompt_tokens.shape
     
-    # 1. Run the Planner on prompt tokens to get waypoints G: (B, K, d_model)
-    # The planner was trained on 64 tokens. If the prompt is shorter, it might be out of distribution,
-    # but we feed it what we have.
+    # 1. Pad prompt to match exactly what the planner expects to prevent OOD collapse
+    # The planner was strictly trained on 64 tokens. 
+    training_prompt_len = 64
+    B, orig_prompt_len = prompt_tokens.shape
+    
+    pad_len = 0
+    if orig_prompt_len < training_prompt_len:
+        pad_len = training_prompt_len - orig_prompt_len
+        # Using 50256 as EOS/pad token for GPT2Tokenizer
+        pad_tensor = torch.full((B, pad_len), 50256, dtype=torch.long, device=device)
+        idx = torch.cat([pad_tensor, prompt_tokens.to(device)], dim=1)
+    elif orig_prompt_len > training_prompt_len:
+        idx = prompt_tokens[:, -training_prompt_len:].clone().to(device)
+    else:
+        idx = prompt_tokens.clone().to(device)
+        
+    prompt_len = training_prompt_len
+    
+    # Run the Planner on prompt tokens to get waypoints G: (B, K, d_model)
     prompt_embeds = model.generator.token_embed(idx)
     pos_prompt = torch.arange(0, prompt_len, dtype=torch.long, device=device).unsqueeze(0)
     prompt_embeds = prompt_embeds + model.generator.pos_embed(pos_prompt)
@@ -87,6 +101,9 @@ def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k
         
         idx = torch.cat((idx, next_token), dim=1)
         
+    # Strip padding if we added it before returning
+    if pad_len > 0:
+        return idx[:, pad_len:]
     return idx
 
 def main():
