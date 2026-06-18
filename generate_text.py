@@ -133,11 +133,25 @@ def main():
     _, _, tokenizer = get_dataset_and_tokenizer(dataset_name=args.dataset, max_seq_len=args.max_seq_len)
     
     prompts = [
+        # History & Politics
         "The early development of the novel in the United States was deeply influenced by",
-        "During the 19th century, the industrial revolution transformed the landscape of",
-        "In modern mathematics, the theory of relativity provides a framework for",
+        "Despite initial public criticism, the new policy was eventually adopted by",
         "The ancient civilizations of Mesoamerica are widely known for their",
-        "Despite initial public criticism, the new policy was eventually adopted by"
+        
+        # Science & Technology
+        "In modern mathematics, the theory of relativity provides a framework for",
+        "Recent advancements in artificial intelligence have raised significant questions about",
+        "The structural integrity of the bridge was compromised when the engineers discovered",
+        
+        # Creative Writing & Fiction
+        "As the dense fog rolled into the harbor, Captain Mercer stared into the abyss and",
+        "The magical forest of Eldoria was said to be guarded by a fierce dragon who",
+        
+        # Dialogue & Conversational
+        "\"I can't believe you kept this a secret for so long,\" Sarah said, her voice trembling. \"Why didn't you",
+        
+        # Biology & Nature
+        "Photosynthesis is a critical biological process where plants convert sunlight into"
     ]
     
     # Process requested models
