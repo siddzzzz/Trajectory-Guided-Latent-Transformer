@@ -149,25 +149,33 @@ def main():
     _, _, tokenizer = get_dataset_and_tokenizer(dataset_name=args.dataset, max_seq_len=args.max_seq_len)
     
     prompts = [
-        # History & Politics
-        "The early development of the novel in the United States was deeply influenced by",
-        "Despite initial public criticism, the new policy was eventually adopted by",
-        "The ancient civilizations of Mesoamerica are widely known for their",
+        # News & Current Events style
+        "In a surprising turn of events, the tech giant announced today that it will",
+        "The newly released government report indicates a significant drop in",
+        "Following the controversial decision, thousands of protesters gathered outside",
+        "Analysts predict that the stock market will see unprecedented volatility after",
+        "Local authorities have confirmed that the missing artifact was finally discovered in",
         
-        # Science & Technology
-        "In modern mathematics, the theory of relativity provides a framework for",
-        "Recent advancements in artificial intelligence have raised significant questions about",
-        "The structural integrity of the bridge was compromised when the engineers discovered",
+        # Wikipedia / Fact-style
+        "The Roman Empire, at its height, spanned across three continents and",
+        "Quantum mechanics is a fundamental theory in physics that provides a description of",
+        "The Great Barrier Reef, one of the most complex natural ecosystems on Earth,",
+        "Alexander Hamilton was an American revolutionary, statesman, and Founding Father of",
+        "In computer science, a neural network is a computational model inspired by",
         
-        # Creative Writing & Fiction
-        "As the dense fog rolled into the harbor, Captain Mercer stared into the abyss and",
-        "The magical forest of Eldoria was said to be guarded by a fierce dragon who",
+        # Blog & Opinion style
+        "I've been using this new productivity method for a month, and I have to say",
+        "Top 10 reasons why you should absolutely avoid visiting this popular tourist destination:",
+        "When it comes to choosing the right programming language for your startup,",
+        "My journey into minimalism started three years ago when I realized that",
+        "If you want to bake the perfect sourdough bread, the most important ingredient is",
         
-        # Dialogue & Conversational
-        "\"I can't believe you kept this a secret for so long,\" Sarah said, her voice trembling. \"Why didn't you",
-        
-        # Biology & Nature
-        "Photosynthesis is a critical biological process where plants convert sunlight into"
+        # Narrative & Story style
+        "The rain battered against the window of the old cabin as the detective",
+        "She found the glowing crystal buried deep inside the cave, pulsing with a",
+        "\"I told you never to come back here,\" the old man whispered, his eyes",
+        "The spaceship's alarms began blaring just as they entered the uncharted asteroid field.",
+        "He opened the dusty journal, and the first sentence immediately caught his eye:"
     ]
     
     # Process requested models
@@ -227,7 +235,7 @@ def main():
             else:
                 out = generate_tgl(model, prompt_tokens, args.max_new_tokens, args.K, args.temperature, args.top_k, args.repetition_penalty)
                 
-            print(f"[{m_type.upper()} OUTPUT]")
+            print(f"[OUTPUT]")
             print(tokenizer.decode(out[0].tolist()))
             print("-" * 50)
 
