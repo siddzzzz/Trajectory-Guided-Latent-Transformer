@@ -8,7 +8,7 @@ from models import BaselineTransformer, TGLTransformer, TGLTransformerV2
 from dataset import get_dataset_and_tokenizer
 
 @torch.no_grad()
-def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top_k=40):
+def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top_k=40, repetition_penalty=1.0):
     model.eval()
     device = next(model.parameters()).device
     idx = prompt_tokens.clone().to(device)
@@ -18,6 +18,16 @@ def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top
         logits, _ = model(idx_cond)
         
         logits = logits[:, -1, :] / temperature
+        
+        # Apply repetition penalty
+        if repetition_penalty != 1.0:
+            for i in range(idx.size(0)):
+                for token in set(idx[i].tolist()):
+                    if logits[i, token] < 0:
+                        logits[i, token] *= repetition_penalty
+                    else:
+                        logits[i, token] /= repetition_penalty
+                        
         if top_k is not None:
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
             logits[logits < v[:, [-1]]] = -float('Inf')
@@ -29,31 +39,30 @@ def generate_baseline(model, prompt_tokens, max_new_tokens, temperature=0.8, top
     return idx
 
 @torch.no_grad()
-def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k=40):
+def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k=40, repetition_penalty=1.0):
     model.eval()
     device = next(model.parameters()).device
     
-    # 1. Pad prompt to match exactly what the planner expects to prevent OOD collapse
-    # The planner was strictly trained on 64 tokens. 
+    # 1. Pad prompt ONLY for the planner to match exactly what it expects
     training_prompt_len = 64
     B, orig_prompt_len = prompt_tokens.shape
     
-    pad_len = 0
     if orig_prompt_len < training_prompt_len:
         pad_len = training_prompt_len - orig_prompt_len
-        # Using 50256 as EOS/pad token for GPT2Tokenizer
         pad_tensor = torch.full((B, pad_len), 50256, dtype=torch.long, device=device)
-        idx = torch.cat([pad_tensor, prompt_tokens.to(device)], dim=1)
+        planner_idx = torch.cat([pad_tensor, prompt_tokens.to(device)], dim=1)
     elif orig_prompt_len > training_prompt_len:
-        idx = prompt_tokens[:, -training_prompt_len:].clone().to(device)
+        planner_idx = prompt_tokens[:, -training_prompt_len:].clone().to(device)
     else:
-        idx = prompt_tokens.clone().to(device)
+        planner_idx = prompt_tokens.clone().to(device)
         
-    prompt_len = training_prompt_len
+    # The generator should process the raw, unpadded prompt to avoid continuous-text mismatch
+    idx = prompt_tokens.clone().to(device)
+    prompt_len = orig_prompt_len
     
-    # Run the Planner on prompt tokens to get waypoints G: (B, K, d_model)
-    prompt_embeds = model.generator.token_embed(idx)
-    pos_prompt = torch.arange(0, prompt_len, dtype=torch.long, device=device).unsqueeze(0)
+    # Run the Planner on padded tokens to get waypoints G: (B, K, d_model)
+    prompt_embeds = model.generator.token_embed(planner_idx)
+    pos_prompt = torch.arange(0, training_prompt_len, dtype=torch.long, device=device).unsqueeze(0)
     prompt_embeds = prompt_embeds + model.generator.pos_embed(pos_prompt)
     G = model.planner(prompt_embeds)
     
@@ -91,6 +100,15 @@ def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k
         
         last_logits = logits[:, -1, :] / temperature
         
+        # Apply repetition penalty
+        if repetition_penalty != 1.0:
+            for i in range(idx.size(0)):
+                for token in set(idx[i].tolist()):
+                    if last_logits[i, token] < 0:
+                        last_logits[i, token] *= repetition_penalty
+                    else:
+                        last_logits[i, token] /= repetition_penalty
+        
         # Sample next token
         if top_k is not None:
             v, _ = torch.topk(last_logits, min(top_k, last_logits.size(-1)))
@@ -101,9 +119,6 @@ def generate_tgl(model, prompt_tokens, max_new_tokens, K, temperature=0.8, top_k
         
         idx = torch.cat((idx, next_token), dim=1)
         
-    # Strip padding if we added it before returning
-    if pad_len > 0:
-        return idx[:, pad_len:]
     return idx
 
 def main():
@@ -113,6 +128,7 @@ def main():
     parser.add_argument('--max_new_tokens', type=int, default=120)
     parser.add_argument('--temperature', type=float, default=0.7)
     parser.add_argument('--top_k', type=int, default=40)
+    parser.add_argument('--repetition_penalty', type=float, default=1.2, help="Penalty for repeating tokens. 1.0 means no penalty.")
     
     # Model config (must match training exactly)
     parser.add_argument('--max_seq_len', type=int, default=256)
@@ -207,9 +223,9 @@ def main():
             prompt_tokens = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long, device=device)
             
             if m_type == 'baseline':
-                out = generate_baseline(model, prompt_tokens, args.max_new_tokens, args.temperature, args.top_k)
+                out = generate_baseline(model, prompt_tokens, args.max_new_tokens, args.temperature, args.top_k, args.repetition_penalty)
             else:
-                out = generate_tgl(model, prompt_tokens, args.max_new_tokens, args.K, args.temperature, args.top_k)
+                out = generate_tgl(model, prompt_tokens, args.max_new_tokens, args.K, args.temperature, args.top_k, args.repetition_penalty)
                 
             print(f"[{m_type.upper()} OUTPUT]")
             print(tokenizer.decode(out[0].tolist()))
