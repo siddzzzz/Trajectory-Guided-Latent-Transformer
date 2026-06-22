@@ -199,14 +199,14 @@ class GeneratorDecoder(nn.Module):
 
 class TGLTransformerV2(nn.Module):
     def __init__(self, vocab_size: int, d_model: int, num_heads: int, d_ff: int, 
-                 num_layers: int, max_seq_len: int, K: int, dropout: float = 0.1):
+                 num_layers: int, max_seq_len: int, K: int, planner_layers: int = 3, dropout: float = 0.1):
         super().__init__()
         self.K = K
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         
         # 1. Trajectory Planner
-        self.planner = LatentPlanner(d_model, num_heads, d_ff, num_layers=3, K=K, dropout=dropout)
+        self.planner = LatentPlanner(d_model, num_heads, d_ff, num_layers=planner_layers, K=K, dropout=dropout)
         
         # 2. Generator Decoder
         self.generator = GeneratorDecoder(vocab_size, d_model, num_heads, d_ff, num_layers, max_seq_len, dropout)
