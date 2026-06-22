@@ -399,6 +399,7 @@ def main(args):
             num_layers=args.num_layers,
             max_seq_len=args.max_seq_len,
             K=args.K,
+            planner_layers=args.planner_layers,
             dropout=args.dropout
         ).to(device)
         
@@ -657,6 +658,7 @@ if __name__ == '__main__':
     parser.add_argument('--num_heads', type=int, default=8)
     parser.add_argument('--d_ff', type=int, default=1024)
     parser.add_argument('--num_layers', type=int, default=6)
+    parser.add_argument('--planner_layers', type=int, default=3, help='Number of layers for the latent planner (TGL V2)')
     parser.add_argument('--restart_fresh', action='store_true')
     parser.add_argument('--checkpoint_dir', type=str, default='checkpoints')
     parser.add_argument('--save_every_steps', type=int, default=30000, help='Save intermediate checkpoints every N steps')
