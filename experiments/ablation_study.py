@@ -7,11 +7,12 @@ from torch.utils.data import DataLoader
 # Add parent directory to path so we can import from models and dataset
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from models import TGLTransformer
+import argparse
+from models import TGLTransformer, TGLTransformerV2
 from dataset import get_dataset_and_tokenizer
 
 @torch.no_grad()
-def evaluate_ablation(model, dataloader, device, prompt_len, ablation_mode=None):
+def evaluate_ablation(model, dataloader, device, prompt_len, model_type, ablation_mode=None):
     model.eval()
     total_loss_text = 0.0
     
@@ -21,7 +22,12 @@ def evaluate_ablation(model, dataloader, device, prompt_len, ablation_mode=None)
         x, y = x.to(device), y.to(device)
         
         # Forward pass with ablation mode
-        _, _, _, loss_text, _, _ = model(x, prompt_len, targets=y, ablation_mode=ablation_mode)
+        if model_type == 'tgl_v2':
+            outputs = model(x, prompt_len, targets=y, ablation_mode=ablation_mode)
+        else:
+            outputs = model(x, prompt_len, targets=y, ablation_mode=ablation_mode)
+            
+        loss_text = outputs[3] # loss_text is the 4th return value
         total_loss_text += loss_text.item()
         
         if step % 50 == 0 and step > 0:
@@ -35,40 +41,48 @@ def evaluate_ablation(model, dataloader, device, prompt_len, ablation_mode=None)
     return perplexity
 
 def main():
+    parser = argparse.ArgumentParser(description="Zero-Shot Ablation Study")
+    parser.add_argument('--model_type', type=str, default='tgl_v2', choices=['tgl', 'tgl_v2'])
+    parser.add_argument('--dataset', type=str, default='openwebtext-10')
+    parser.add_argument('--ckpt', type=str, required=True, help="Path to checkpoint")
+    
+    # Model config
+    parser.add_argument('--d_model', type=int, default=1024)
+    parser.add_argument('--num_heads', type=int, default=16)
+    parser.add_argument('--d_ff', type=int, default=4096)
+    parser.add_argument('--num_layers', type=int, default=12)
+    parser.add_argument('--planner_layers', type=int, default=3)
+    parser.add_argument('--max_seq_len', type=int, default=256)
+    parser.add_argument('--K', type=int, default=8)
+    parser.add_argument('--batch_size', type=int, default=16)
+    
+    args = parser.parse_args()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Using device: {device}")
     
-    dataset_name = "wikitext2"
     prompt_len = 64
-    max_seq_len = 256
-    batch_size = 8  # Larger batch size for faster evaluation
     
     # Load dataset
     _, val_dataset, tokenizer = get_dataset_and_tokenizer(
-        dataset_name=dataset_name, max_seq_len=max_seq_len
+        dataset_name=args.dataset, max_seq_len=args.max_seq_len
     )
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
     
     # Instantiate Model
-    model = TGLTransformer(
-        vocab_size=tokenizer.vocab_size,
-        d_model=256,
-        num_heads=8,
-        d_ff=1024,
-        num_layers=6,
-        max_seq_len=max_seq_len,
-        K=8,
-        dropout=0.1
-    ).to(device)
+    if args.model_type == 'tgl_v2':
+        model = TGLTransformerV2(
+            vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
+            d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, K=args.K, 
+            planner_layers=args.planner_layers, dropout=0.0
+        ).to(device)
+    else:
+        model = TGLTransformer(
+            vocab_size=tokenizer.vocab_size, d_model=args.d_model, num_heads=args.num_heads,
+            d_ff=args.d_ff, num_layers=args.num_layers, max_seq_len=args.max_seq_len, K=args.K, dropout=0.0
+        ).to(device)
     
-    # Load best checkpoint
-    checkpoint_path = os.path.join("checkpoints", dataset_name, "best_model_tgl.pt")
-    if not os.path.exists(checkpoint_path):
-        print(f"Error: Checkpoint not found at {checkpoint_path}")
-        return
-        
-    print(f"Loading checkpoint from {checkpoint_path}...")
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    print(f"Loading checkpoint from {args.ckpt}...")
+    checkpoint = torch.load(args.ckpt, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
     print("Checkpoint loaded successfully.")
     
@@ -77,12 +91,12 @@ def main():
     results = {}
     
     for mode in modes:
-        perp = evaluate_ablation(model, val_loader, device, prompt_len, ablation_mode=mode)
+        perp = evaluate_ablation(model, val_loader, device, prompt_len, args.model_type, ablation_mode=mode)
         mode_name = mode if mode else 'NORMAL'
         results[mode_name] = perp
         
     print("========================================")
-    print("       ABLATION STUDY RESULTS           ")
+    print(f"       ABLATION STUDY RESULTS ({args.model_type.upper()})")
     print("========================================")
     for mode, perp in results.items():
         print(f"  {mode.upper():<10} : {perp:.4f}")
