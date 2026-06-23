@@ -129,6 +129,7 @@ def main():
     parser.add_argument('--temperature', type=float, default=0.7)
     parser.add_argument('--top_k', type=int, default=40)
     parser.add_argument('--repetition_penalty', type=float, default=1.2, help="Penalty for repeating tokens. 1.0 means no penalty.")
+    parser.add_argument('--output_file', type=str, default="generation_results.txt", help="File to save the generated text")
     
     # Model config (must match training exactly)
     parser.add_argument('--max_seq_len', type=int, default=256)
@@ -155,6 +156,11 @@ def main():
         "Following the controversial decision, thousands of protesters gathered outside",
         "Analysts predict that the stock market will see unprecedented volatility after",
         "Local authorities have confirmed that the missing artifact was finally discovered in",
+        "The recent summit between the two nations concluded with a historic agreement to",
+        "Experts warn that the ongoing climate anomaly could lead to severe disruptions in",
+        "The groundbreaking new legislation aims to provide comprehensive support for",
+        "In sports news, the underdog team pulled off an incredible upset against",
+        "The latest medical study published in the journal reveals a promising new treatment for",
         
         # Wikipedia / Fact-style
         "The Roman Empire, at its height, spanned across three continents and",
@@ -162,6 +168,11 @@ def main():
         "The Great Barrier Reef, one of the most complex natural ecosystems on Earth,",
         "Alexander Hamilton was an American revolutionary, statesman, and Founding Father of",
         "In computer science, a neural network is a computational model inspired by",
+        "The French Revolution was a period of radical political and societal change in France that",
+        "Photosynthesis is a process used by plants and other organisms to convert light energy into",
+        "The Industrial Revolution, which began in Great Britain in the late 18th century,",
+        "Black holes are regions of spacetime exhibiting gravitational acceleration so strong that",
+        "The Renaissance was a fervent period of European cultural, artistic, political and",
         
         # Blog & Opinion style
         "I've been using this new productivity method for a month, and I have to say",
@@ -169,17 +180,46 @@ def main():
         "When it comes to choosing the right programming language for your startup,",
         "My journey into minimalism started three years ago when I realized that",
         "If you want to bake the perfect sourdough bread, the most important ingredient is",
+        "Here is why the latest blockbuster movie completely failed to live up to the hype:",
+        "The secret to a successful morning routine isn't waking up at 5 AM, but rather",
+        "I finally deleted all my social media accounts for a week, and the results were",
+        "Investing in cryptocurrency might seem terrifying for beginners, but the reality is",
+        "Why everyone is completely wrong about the future of remote work:",
         
         # Narrative & Story style
         "The rain battered against the window of the old cabin as the detective",
         "She found the glowing crystal buried deep inside the cave, pulsing with a",
         "\"I told you never to come back here,\" the old man whispered, his eyes",
         "The spaceship's alarms began blaring just as they entered the uncharted asteroid field.",
-        "He opened the dusty journal, and the first sentence immediately caught his eye:"
+        "He opened the dusty journal, and the first sentence immediately caught his eye:",
+        "As the clock struck midnight, the heavy oak doors of the mansion slowly",
+        "The dragon circled the burning village one last time before it finally",
+        "\"We only have three minutes before the reactor goes critical!\" she shouted over",
+        "The mysterious stranger walked into the crowded tavern, instantly silencing the",
+        "When the ancient spell was finally broken, the entire kingdom suddenly",
+        
+        # Forum / Social Media style
+        "Am I the only one who thinks that the ending of that series was completely",
+        "Can someone please explain to me why everyone is so obsessed with",
+        "I just had the worst experience at the DMV today. First of all,",
+        "Unpopular opinion: pizza is highly overrated and here is exactly why.",
+        "Need advice: my roommate refuses to clean the kitchen and I am about to",
+        "Just saw the most incredible sunset at the beach today. It made me realize that",
+        "What is the absolute best video game of all time and why is it",
+        "AITA for refusing to attend my sister's wedding because she wouldn't let me",
+        "I've been trying to learn guitar for six months now, and my biggest struggle is",
+        "Does anyone else remember that weird cartoon from the 90s where"
     ]
     
+    # Initialize output file
+    with open(args.output_file, 'w', encoding='utf-8') as f:
+        f.write("GENERATION ABLATION RESULTS\n")
+        f.write("="*50 + "\n")
+        
+    print(f"Generations will be saved to: {args.output_file}")
+    
     # Process requested models
-    models_to_run = ['tgl_v2', 'baseline', 'tgl'] if args.model_type == 'all' else [args.model_type]
+    models_to_run = ['tgl_v2', 'baseline'] if args.model_type == 'all' else [args.model_type]
     for m_type in models_to_run:
         print("\n" + "="*80)
         print(f"Loading {m_type.upper()} model...")
@@ -224,10 +264,13 @@ def main():
         checkpoint = torch.load(ckpt, map_location=device)
         model.load_state_dict(checkpoint['model_state_dict'])
         
-        for p_idx, prompt in enumerate(prompts):
-            print(f"\n--- Prompt {p_idx + 1}/{len(prompts)} ---")
-            print(f"PROMPT: '{prompt}'")
+        with open(args.output_file, 'a', encoding='utf-8') as f:
+            f.write(f"\n{'='*80}\n")
+            f.write(f"MODEL: {m_type.upper()}\n")
+            f.write(f"{'='*80}\n\n")
             
+        from tqdm import tqdm
+        for p_idx, prompt in enumerate(tqdm(prompts, desc=f"Generating with {m_type.upper()}")):
             prompt_tokens = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long, device=device)
             
             if m_type == 'baseline':
@@ -235,9 +278,15 @@ def main():
             else:
                 out = generate_tgl(model, prompt_tokens, args.max_new_tokens, args.K, args.temperature, args.top_k, args.repetition_penalty)
                 
-            print(f"[OUTPUT]")
-            print(tokenizer.decode(out[0].tolist()))
-            print("-" * 50)
+            generated_text = tokenizer.decode(out[0].tolist())
+            
+            # Write to file instead of terminal
+            with open(args.output_file, 'a', encoding='utf-8') as f:
+                f.write(f"--- Prompt {p_idx + 1}/{len(prompts)} ---\n")
+                f.write(f"PROMPT: '{prompt}'\n")
+                f.write(f"[OUTPUT]\n")
+                f.write(generated_text + "\n")
+                f.write("-" * 50 + "\n\n")
 
 if __name__ == '__main__':
     main()
