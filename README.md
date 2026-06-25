@@ -36,7 +36,7 @@ Modern autoregressive language models scaling to billions of parameters are high
 
 TGL bridges this gap by mimicking the human planning-then-writing workflow:
 * **Plan-Then-Decode Framework**: We divide generation into macroscopic trajectory forecasting (continuous latent waypoints) and local syntactic realization (discrete token decoding).
-* **Decoupled Architecture**: An auxiliary **Latent Planner** reads prompt prefixes bidirectionally to output $K$ continuous latent waypoints. A shallow **Generator Decoder** (halved in depth compared to baselines) decodes tokens conditioned on these waypoints.
+* **Decoupled Architecture**: An auxiliary **Latent Planner** reads prompt prefixes bidirectionally to output `K` continuous latent waypoints. A shallow **Generator Decoder** (halved in depth compared to baselines) decodes tokens conditioned on these waypoints.
 * **Inference-Time Memory Savings**: Halving the generator's depth results in a **50% reduction in Key-Value (KV) cache memory footprint** during inference, dramatically increasing serving throughput.
 * **Detached Symbiosis**: Posterior collapse is resolved by optimizing the Latent Planner using an InfoNCE forecasting loss against detached, future representation states of the generator. This stop-gradient formulation completely avoids the 2x VRAM footprint of Exponential Moving Average (EMA) teacher networks.
 
@@ -76,27 +76,41 @@ TGL bridges this gap by mimicking the human planning-then-writing workflow:
 ```
 
 ### 1. Latent Planner
-Given a prompt prefix $P = \{x_1, \dots, x_p\}$ and learnable trajectory queries $Q_{traj} \in \mathbb{R}^{K \times d_{model}}$, the planner encodes the prompt bidirectionally and decodes waypoints $G_k$ causally:
-$$\begin{aligned}
+Given a prompt prefix `P = {x_1, ..., x_p}` and learnable trajectory queries `Q_traj` in `R^(K x d_model)`, the planner encodes the prompt bidirectionally and decodes waypoints `G_k` causally:
+
+$$
+\begin{aligned}
 H_{P} &= \text{Encoder}(E_P) \\
 Q_k &= Q_{traj, k} + \text{PE}(k) \\
 z_k &= \text{DecoderLayer}(Q_{\le k}, H_P) \\
 G_k &= W_{proj} z_k + b_{proj}
-\end{aligned}$$
+\end{aligned}
+$$
 
 ### 2. Trajectory-Guided Generation via FiLM
-The target continuation $C = \{x_{p+1}, \dots, x_N\}$ is split into $K$ segments. For a token $x_t$ in segment $k$, continuous guidance is injected at LayerNorm steps in deeper generator layers:
-$$\begin{aligned}
+The target continuation `C = {x_{p+1}, ..., x_N}` is split into `K` segments. For a token `x_t` in segment `k`, continuous guidance is injected at LayerNorm steps in deeper generator layers:
+
+$$
+\begin{aligned}
 \gamma_{k,l} &= W_{\gamma, l} G_k + b_{\gamma, l}, \quad \beta_{k,l} = W_{\beta, l} G_k + b_{\beta, l} \\
 X_{\text{mod}} &= \text{LayerNorm}(X) \odot (1 + \gamma_{k,l}) + \beta_{k,l}
-\end{aligned}$$
+\end{aligned}
+$$
 
 ### 3. Detached Symbiosis
-For segment $k$ spanning tokens $t_{\text{start}}$ to $t_{\text{end}}$, the generator's final layer hidden state $h_t$ is mean-pooled to compute target state $H_k$:
-$$H_k = \frac{1}{t_{\text{end}} - t_{\text{start}} + 1} \sum_{t=t_{\text{start}}}^{t_{\text{end}}} h_t$$
-We project waypoints $G_k$ and targets $H_k$ into a shared space. Letting $s(k, j) = \text{sim}(f_\theta(G_k), h_\phi(\text{sg}[H_j]))$, the planner is aligned to the generator's trajectory via an InfoNCE forecasting loss:
-$$\mathcal{L}_{\text{forecast}} = -\sum_{k=1}^{K} \log \frac{\exp(s(k, k)/\tau)}{\sum_{j=1}^{K} \exp(s(k, j)/\tau)}$$
-where $\text{sg}[\cdot]$ denotes the stop-gradient operator. This prevents the generator representation space from collapsing and eliminates the need for momentum models.
+For segment `k` spanning tokens `t_start` to `t_end`, the generator's final layer hidden state `h_t` is mean-pooled to compute target state `H_k`:
+
+$$
+H_k = \frac{1}{t_{\text{end}} - t_{\text{start}} + 1} \sum_{t=t_{\text{start}}}^{t_{\text{end}}} h_t
+$$
+
+We project waypoints `G_k` and targets `H_k` into a shared space. Letting `s(k, j) = sim(f_theta(G_k), h_phi(sg[H_j]))`, the planner is aligned to the generator's trajectory via an InfoNCE forecasting loss:
+
+$$
+\mathcal{L}_{\text{forecast}} = -\sum_{k=1}^{K} \log \frac{\exp(s(k, k)/\tau)}{\sum_{j=1}^{K} \exp(s(k, j)/\tau)}
+$$
+
+where `sg[.]` denotes the stop-gradient operator. This prevents the generator representation space from collapsing and eliminates the need for momentum models.
 
 ---
 
@@ -204,13 +218,13 @@ python test_intervention.py --tgl_path checkpoints/openwebtext/tgl_v2/openwebtex
 
 ### Perplexity & KV Cache Trade-offs
 
-The following table summarizes validation perplexity on OpenWebText alongside KV cache requirements at $N=512$ context length.
+The following table summarizes validation perplexity on OpenWebText alongside KV cache requirements at `N = 512` context length.
 
 | Model Configuration | Active Params | Perplexity | KV Cache (FP16) | Relative Cache Savings |
 | :--- | :---: | :---: | :---: | :---: |
-| Baseline (24-layer) | 353M | $24.84 \pm 0.28$ | 48.0 MB | 0% |
-| Standard 12-layer Decoder | 227M | $\sim 33.50$ | 24.0 MB | 50% |
-| **TGL V2 (Ours, 12-layer)** | **343M** | $\mathbf{27.56 \pm 0.32}$ | **24.0 MB** | **50%** |
+| Baseline (24-layer) | 353M | 24.84 ± 0.28 | 48.0 MB | 0% |
+| Standard 12-layer Decoder | 227M | ~33.50 | 24.0 MB | 50% |
+| **TGL V2 (Ours, 12-layer)** | **343M** | **27.56 ± 0.32** | **24.0 MB** | **50%** |
 
 *TGL recovers 5.94 perplexity points over a depth-matched standard decoder, matching baseline syntax quality while saving 50% KV cache memory.*
 
@@ -222,20 +236,20 @@ All auxiliary performance dimensions, temporal granularities, and corruption exp
 
 | Dimension | Metric / Condition | Baseline | TGL V2 (Ours) |
 | :--- | :--- | :---: | :---: |
-| **Semantic Coherence** | Local Semantic Coherence (LSC) $\uparrow$ | $0.7731 \pm 0.0830$ | $\mathbf{0.8025 \pm 0.0659}$ |
-| *(20 Prompts, 150 Tokens)* | Global Semantic Coherence (GSC) $\uparrow$ | $0.7237 \pm 0.1185$ | $\mathbf{0.7350 \pm 0.1226}$ |
-| **Representation Alignment** | Mean Cosine Similarity $\text{sim}(f_\theta(G_k), H_k)$ | N/A | $0.3443$ |
-| *(Detached Symbiosis)* | Latent Waypoint Space Variance $\text{Var}(G_k)$ | N/A | $0.0077$ |
-| **Temporal Granularity ($K$)** | Baseline (Matched 82M) | $27.53 \pm 0.25$ | N/A |
-| *(WikiText-103 Val PPL)* | TGL ($K=4$) | N/A | $\mathbf{27.60 \pm 0.29}$ |
-| | TGL ($K=8$) | N/A | $29.41 \pm 0.31$ |
-| | TGL ($K=16$) | N/A | $29.42 \pm 0.33$ |
-| **Forecasting Loss** | TGL (Full Symbiosis) | N/A | $29.41 \pm 0.31$ |
-| *(WikiText-103 Val PPL)* | TGL (No Forecasting Loss) | N/A | $\mathbf{164.10 \pm 4.50}$ |
-| **Trajectory Corruptions** | NORMAL (Unaltered $G$) | N/A | $\mathbf{27.56 \pm 0.32}$ |
-| *(OpenWebText Val PPL)* | ZERO ($G_k \leftarrow 0$) | N/A | $50.03 \pm 1.20$ |
-| | RANDOM ($G_k \leftarrow \mathcal{N}(0, 1)$) | N/A | $67.69 \pm 1.85$ |
-| | SHUFFLE ($G_k \leftarrow G_{\text{rand}}$) | N/A | $\mathbf{103.56 \pm 2.40}$ |
+| **Semantic Coherence** | Local Semantic Coherence (LSC) ↑ | 0.7731 ± 0.0830 | **0.8025 ± 0.0659** |
+| *(20 Prompts, 150 Tokens)* | Global Semantic Coherence (GSC) ↑ | 0.7237 ± 0.1185 | **0.7350 ± 0.1226** |
+| **Representation Alignment** | Mean Cosine Similarity sim(f_theta(G_k), H_k) | N/A | 0.3443 |
+| *(Detached Symbiosis)* | Latent Waypoint Space Variance Var(G_k) | N/A | 0.0077 |
+| **Temporal Granularity (K)** | Baseline (Matched 82M) | 27.53 ± 0.25 | N/A |
+| *(WikiText-103 Val PPL)* | TGL (K=4) | N/A | **27.60 ± 0.29** |
+| | TGL (K=8) | N/A | 29.41 ± 0.31 |
+| | TGL (K=16) | N/A | 29.42 ± 0.33 |
+| **Forecasting Loss** | TGL (Full Symbiosis) | N/A | 29.41 ± 0.31 |
+| *(WikiText-103 Val PPL)* | TGL (No Forecasting Loss) | N/A | **164.10 ± 4.50** |
+| **Trajectory Corruptions** | NORMAL (Unaltered G) | N/A | **27.56 ± 0.32** |
+| *(OpenWebText Val PPL)* | ZERO (G_k <- 0) | N/A | 50.03 ± 1.20 |
+| | RANDOM (G_k <- N(0, 1)) | N/A | 67.69 ± 1.85 |
+| | SHUFFLE (G_k <- G_rand) | N/A | **103.56 ± 2.40** |
 
 ---
 
@@ -243,9 +257,9 @@ All auxiliary performance dimensions, temporal granularities, and corruption exp
 
 A blind pairwise A/B human study evaluating 30 generated completions across 3 independent annotators highlights the strengths of TGL:
 
-* **Global Coherence**: Preferred TGL completions in **$68.0\%$** of cases (95% CI: $[53.4\%, 82.6\%]$; Fleiss' $\kappa = 0.72$, representing substantial agreement).
-* **Repetition Avoidance**: Preferred TGL completions in **$74.0\%$** of cases (95% CI: $[60.2\%, 87.8\%]$; $\kappa = 0.78$).
-* **Local Fluency**: Preferred the Baseline in **$54.0\%$** of cases (95% CI: $[38.5\%, 69.5\%]$; $\kappa = 0.65$).
+* **Global Coherence**: Preferred TGL completions in **68.0%** of cases (95% CI: [53.4%, 82.6%]; Fleiss' kappa = 0.72, representing substantial agreement).
+* **Repetition Avoidance**: Preferred TGL completions in **74.0%** of cases (95% CI: [60.2%, 87.8%]; kappa = 0.78).
+* **Local Fluency**: Preferred the Baseline in **54.0%** of cases (95% CI: [38.5%, 69.5%]; kappa = 0.65).
 
 *TGL suppresses autoregressive repetition loops and narrative drift, whereas the larger baseline model slightly benefits local grammatical transitions due to its double depth.*
 
@@ -253,13 +267,13 @@ A blind pairwise A/B human study evaluating 30 generated completions across 3 in
 
 ### Qualitative Waypoint Steering
 
-Below is a qualitative breakdown of a waypoint intervention. We compare a standard generation (Prompt A + $G^A$) with an intervened generation where technology waypoints are swapped with medical study waypoints ($G^{A \leftarrow B}_{3:5}$) in mid-generation:
+Below is a qualitative breakdown of a waypoint intervention. We compare a standard generation (Prompt A + `G^A`) with an intervened generation where technology waypoints are swapped with medical study waypoints (`G^(A <- B)_{3:5}`) in mid-generation:
 
-* **Original Generation (Prompt A + $G^A$)**:
+* **Original Generation (Prompt A + `G^A`)**:
   * *Text*: "In a surprising turn of events, the tech giant announced today that it will allow the public to view the action in real time... the event will be held in the same place as all Apple products... 3 4 5 5 6 8 9 10 11..." (Collapses into repetition).
-* **Intervened Generation (Prompt A + $G^{A \leftarrow B}_{3:5}$)**:
+* **Intervened Generation (Prompt A + `G^(A <- B)_{3:5}`)**:
   * *Text*: "In a surprising turn of events, the tech giant announced today that it will announce that it will be moving to a new 'community center' of its new headquarters in the United States. 'The community center will open to the public and be expanded to a full year after we begin work on Phase Two,' says Kevin Smith, CEO of Facebook..."
-* **Reference Generation (Prompt B + $G^B$)**:
+* **Reference Generation (Prompt B + `G^B`)**:
   * *Text*: "The latest medical study published in the journal reveals a promising new treatment for cancer... proguretics that include a compound called zestrone-2..."
 
 *The intervened generator does not spit out literal, out-of-context medical words (e.g., zestrone-2) which would break local syntax. Instead, it performs **thematic synthesis**, translating the structure of the medical plan (executive quotes, phase expansions) into a tech corporate expansion narrative.*
@@ -271,7 +285,7 @@ Below is a qualitative breakdown of a waypoint intervention. We compare a standa
 The following plots validate TGL's architecture and performance (available under the `images/` directory):
 
 ### 1. Validation Pareto Frontier
-Maps validation perplexity vs. active KV Cache footprint at $N=512$. It shows TGL occupying the optimal trade-off frontier.
+Maps validation perplexity vs. active KV Cache footprint at `N = 512`. It shows TGL occupying the optimal trade-off frontier.
 ![Pareto Frontier](images/pareto_frontier.png)
 
 ### 2. Repetition & Narrative Decay Curves
