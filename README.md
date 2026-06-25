@@ -121,7 +121,7 @@ Trajectory-Guided-Latent-Transformer/
 ├── models/
 │   ├── baseline_transformer.py   # Standard GPT-2 style causal baseline model
 │   ├── tgl_transformer.py        # TGL V1 architecture (EMA-based contrastive loss)
-│   └── tgl_transformer_v2.py     # TGL V2 architecture (Detached Symbiosis, stop-gradient)
+│   └── tgl_transformer_v2.py     # TGL architecture featuring Detached Symbiosis (stop-gradient)
 │
 ├── dataset.py                     # HuggingFace integration, tokenization, & dataset splits
 ├── train.py                       # Robust multi-GPU trainer supporting checkpoint resumption
@@ -172,7 +172,7 @@ The `train.py` script includes advanced features such as automatic gradient accu
 python train.py --model_type baseline --dataset openwebtext-10 --epochs 1 --batch_size 16 --accumulate_steps 16 --lr 2e-4 --max_seq_len 256 --d_model 1024 --num_heads 16 --d_ff 4096 --num_layers 24 --checkpoint_dir checkpoints/openwebtext/baseline --metrics_file metrics_baseline.json
 ```
 
-#### B. TGL V2 with Detached Symbiosis (12 Generator Layers + 3 Planner Layers)
+#### B. TGL with Detached Symbiosis (12 Generator Layers + 3 Planner Layers)
 ```bash
 python train.py --model_type tgl_v2 --dataset openwebtext-10 --epochs 1 --batch_size 16 --accumulate_steps 16 --lr 2e-4 --max_seq_len 256 --d_model 1024 --num_heads 16 --d_ff 4096 --num_layers 12 --K 8 --checkpoint_dir checkpoints/openwebtext/tgl_v2 --metrics_file metrics_tgl_v2.json
 ```
@@ -224,7 +224,7 @@ The following table summarizes validation perplexity on OpenWebText alongside KV
 | :--- | :---: | :---: | :---: | :---: |
 | Baseline (24-layer) | 353M | 24.84 ± 0.28 | 48.0 MB | 0% |
 | Standard 12-layer Decoder | 227M | ~33.50 | 24.0 MB | 50% |
-| **TGL V2 (Ours, 12-layer)** | **343M** | **27.56 ± 0.32** | **24.0 MB** | **50%** |
+| **TGL (Ours, 12-layer)** | **343M** | **27.56 ± 0.32** | **24.0 MB** | **50%** |
 
 *TGL recovers 5.94 perplexity points over a depth-matched standard decoder, matching baseline syntax quality while saving 50% KV cache memory.*
 
@@ -234,7 +234,7 @@ The following table summarizes validation perplexity on OpenWebText alongside KV
 
 All auxiliary performance dimensions, temporal granularities, and corruption experiments are unified below:
 
-| Dimension | Metric / Condition | Baseline | TGL V2 (Ours) |
+| Dimension | Metric / Condition | Baseline | TGL (Ours) |
 | :--- | :--- | :---: | :---: |
 | **Semantic Coherence** | Local Semantic Coherence (LSC) ↑ | 0.7731 ± 0.0830 | **0.8025 ± 0.0659** |
 | *(20 Prompts, 150 Tokens)* | Global Semantic Coherence (GSC) ↑ | 0.7237 ± 0.1185 | **0.7350 ± 0.1226** |
@@ -299,10 +299,6 @@ Demonstrates the split modulation design. Layer normalization adjustments (FiLM 
 ### 4. Perplexity vs. Context Length Sensitivity
 Compares baseline and TGL validation perplexity as context prompt length increases. Highlights TGL's ability to compress longer context inputs.
 ![Prompt Sensitivity](images/prompt_sensitivity.png)
-
-### 5. Training Loss Profiles
-Plots the convergence breakdown of the combined objective function, showing joint convergence of cross-entropy, InfoNCE forecasting, and chunk boundary losses.
-![TGL Loss Breakdown](images/tgl_loss_breakdown.png)
 
 ---
 
