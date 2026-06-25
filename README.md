@@ -268,27 +268,27 @@ Below is a qualitative breakdown of a waypoint intervention. We compare a standa
 
 ## 📊 Visualizations & Plots
 
-The following plots validate TGL's architecture and performance (available under the `plots/` directory):
+The following plots validate TGL's architecture and performance (available under the `images/` directory):
 
 ### 1. Validation Pareto Frontier
 Maps validation perplexity vs. active KV Cache footprint at $N=512$. It shows TGL occupying the optimal trade-off frontier.
-![Pareto Frontier](plots/pareto_frontier.png)
+![Pareto Frontier](images/pareto_frontier.png)
 
 ### 2. Repetition & Narrative Decay Curves
 Tracks the duplicate 4-gram ratio as sequence length scales from 50 to 200 tokens. TGL maintains stable, low repetition rates, whereas the baseline exhibits rapid decay.
-![Repetition Trends](plots/repetition_coherence_trends.png)
+![Repetition Trends](images/repetition_coherence_trends.png)
 
 ### 3. Layer-Wise Modulation Strength
 Demonstrates the split modulation design. Layer normalization adjustments (FiLM parameters) remain zero through layers 1--6 (syntactic processing zone) and peak at deeper layers.
-![FiLM Intensity](paper/Figures/film_intensity.png)
+![FiLM Intensity](images/film_intensity.png)
 
 ### 4. Perplexity vs. Context Length Sensitivity
 Compares baseline and TGL validation perplexity as context prompt length increases. Highlights TGL's ability to compress longer context inputs.
-![Prompt Sensitivity](paper/Figures/prompt_sensitivity.png)
+![Prompt Sensitivity](images/prompt_sensitivity.png)
 
 ### 5. Training Loss Profiles
 Plots the convergence breakdown of the combined objective function, showing joint convergence of cross-entropy, InfoNCE forecasting, and chunk boundary losses.
-![TGL Loss Breakdown](plots/tgl_loss_breakdown.png)
+![TGL Loss Breakdown](images/tgl_loss_breakdown.png)
 
 ---
 
