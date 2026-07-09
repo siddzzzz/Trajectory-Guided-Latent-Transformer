@@ -23,3 +23,5 @@ run_ablations.sh
 paper/
 ablation_results.txt
 plots_l4/
+TGL_Code_Supplement/
+__pycache__/
