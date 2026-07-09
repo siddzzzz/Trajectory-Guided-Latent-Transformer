@@ -289,32 +289,43 @@ def main():
     # Generate single-column plot using matplotlib
     try:
         import matplotlib.pyplot as plt
+        # Configure matplotlib to embed fonts as vector outlines (Type 42 / TrueType)
+        plt.rcParams['pdf.fonttype'] = 42
+        plt.rcParams['ps.fonttype'] = 42
+        
+        # Configure font family and sizes for improved readability
+        plt.rcParams['font.family'] = 'sans-serif'
+        plt.rcParams['font.sans-serif'] = ['Helvetica', 'Arial', 'DejaVu Sans', 'Liberation Sans', 'sans-serif']
+        plt.rcParams['xtick.labelsize'] = 10
+        plt.rcParams['ytick.labelsize'] = 10
+        
         fig, ax = plt.subplots(figsize=(5.5, 4.0), dpi=300)
         
         baseline_rep_pct = [val * 100 for val in summary['baseline_rep_mean']]
         tgl_rep_pct = [val * 100 for val in summary['tgl_rep_mean']]
         
-        ax.plot(lengths, baseline_rep_pct, label='Baseline (24-layer)', color='#e74c3c', marker='s', linewidth=2, markersize=6)
-        ax.plot(lengths, tgl_rep_pct, label='TGL (12-layer)', color='#3498db', marker='o', linewidth=2, markersize=6)
-        ax.set_title('Duplicate 4-Gram Ratio vs. Sequence Length', fontsize=11, fontweight='bold', pad=10)
-        ax.set_xlabel('Generated Tokens', fontsize=10)
-        ax.set_ylabel('Repetition Rate (%)', fontsize=10)
+        ax.plot(lengths, baseline_rep_pct, label='Baseline (24-layer)', color='#e74c3c', marker='s', linewidth=2.5, markersize=7)
+        ax.plot(lengths, tgl_rep_pct, label='TGL (12-layer)', color='#3498db', marker='o', linewidth=2.5, markersize=7)
+        # Title is removed to comply with academic guidelines
+        ax.set_xlabel('Generated Tokens', fontsize=12, labelpad=6)
+        ax.set_ylabel('Repetition Rate (%)', fontsize=12, labelpad=6)
         ax.set_xticks(lengths)
         ax.set_ylim(0, max(max(baseline_rep_pct), max(tgl_rep_pct)) * 1.15)
-        ax.legend(frameon=True, fontsize=9, loc='upper left')
+        ax.legend(frameon=True, fontsize=10.5, loc='upper left')
         ax.grid(True, linestyle=':', alpha=0.6)
 
         plt.tight_layout()
         os.makedirs("plots", exist_ok=True)
-        plot_path = "plots/repetition_coherence_trends.png"
-        plt.savefig(plot_path, bbox_inches='tight')
-        print(f"Saved trends plot to {plot_path}")
+        # Save as PNG
+        plt.savefig("plots/repetition_coherence_trends.png", bbox_inches='tight', dpi=300)
+        # Save as PDF
+        plt.savefig("plots/repetition_coherence_trends.pdf", bbox_inches='tight')
         
         paper_fig_dir = "paper/Figures"
         if os.path.exists(paper_fig_dir):
-            paper_plot_path = os.path.join(paper_fig_dir, "repetition_coherence_trends.png")
-            plt.savefig(paper_plot_path, bbox_inches='tight')
-            print(f"Saved trends plot to {paper_plot_path}")
+            plt.savefig(os.path.join(paper_fig_dir, "repetition_coherence_trends.pdf"), bbox_inches='tight')
+            plt.savefig(os.path.join(paper_fig_dir, "repetition_coherence_trends.png"), bbox_inches='tight', dpi=300)
+            print("Successfully saved PDF and PNG plots to paper/Figures/")
             
         plt.close()
     except Exception as e:
