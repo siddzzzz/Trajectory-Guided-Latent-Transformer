@@ -6,9 +6,10 @@ from models import TGLTransformerV2
 from dataset import get_dataset_and_tokenizer
 
 @torch.no_grad()
-def generate_tgl_custom(model, prompt_tokens, max_new_tokens, K, custom_G, temperature=0.8, top_k=40):
+def generate_tgl_custom(model, prompt_tokens, max_new_tokens, K, custom_G, temperature=0.8, top_k=40, seed=42):
     model.eval()
     device = next(model.parameters()).device
+    rng = torch.Generator(device=device).manual_seed(seed)
     idx = prompt_tokens.clone().to(device)
     
     B, prompt_len = prompt_tokens.shape
@@ -48,7 +49,7 @@ def generate_tgl_custom(model, prompt_tokens, max_new_tokens, K, custom_G, tempe
             last_logits[last_logits < v[:, [-1]]] = -float('Inf')
             
         probs = F.softmax(last_logits, dim=-1)
-        next_token = torch.multinomial(probs, num_samples=1)
+        next_token = torch.multinomial(probs, num_samples=1, generator=rng)
         idx = torch.cat((idx, next_token), dim=1)
         waypoint_history.append(active_k.clone())
         
