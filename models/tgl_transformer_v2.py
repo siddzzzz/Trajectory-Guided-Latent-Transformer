@@ -36,20 +36,21 @@ class TGLAttention(nn.Module):
         k = self.W_K(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         v = self.W_V(x).view(B, N, self.num_heads, self.d_k).transpose(1, 2)
         
-        # 2. Local attention scores: (B, num_heads, N, N)
-        scores = torch.matmul(q, k.transpose(-2, -1))
-        scores = scores / math.sqrt(self.d_k)
-        
-        # 3. Apply causal mask
-        causal_mask = self.bias[:, :, :N, :N] == 0
-        scores = scores.masked_fill(causal_mask, float('-inf'))
-        
-        # Softmax
-        attn_weights = F.softmax(scores, dim=-1)
-        attn_weights = self.attn_dropout(attn_weights)
-        
-        # 4. Value aggregation
-        out = torch.matmul(attn_weights, v)
+        # 2. FlashAttention / SDPA when available, fallback to manual causal attention
+        if hasattr(F, 'scaled_dot_product_attention'):
+            out = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=None,
+                dropout_p=self.attn_dropout.p if self.training else 0.0,
+                is_causal=True,
+            )
+        else:
+            scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
+            causal_mask = self.bias[:, :, :N, :N] == 0
+            scores = scores.masked_fill(causal_mask, float('-inf'))
+            attn_weights = F.softmax(scores, dim=-1)
+            attn_weights = self.attn_dropout(attn_weights)
+            out = torch.matmul(attn_weights, v)
         
         # Reshape and project
         out = out.transpose(1, 2).contiguous().view(B, N, self.d_model)
@@ -279,8 +280,8 @@ class TGLTransformerV2(nn.Module):
         L_r = N - prompt_len
         C = math.ceil(L_r / self.K)
         
-        g_seq = torch.zeros(B, N, self.d_model, device=device)
-        boundary_targets = torch.full((B, N), -1.0, device=device) # -1.0 means ignore
+        g_seq = torch.zeros(B, N, self.d_model, device=device, dtype=prompt_embeds.dtype)
+        boundary_targets = torch.full((B, N), -1.0, device=device, dtype=prompt_embeds.dtype) # -1.0 means ignore
         
         for t in range(prompt_len, N):
             t_resp = t - prompt_len
@@ -303,7 +304,7 @@ class TGLTransformerV2(nn.Module):
         # 4. Extract chunk-boundary representations from Generator hidden states
         # CRITICAL FIX: Detached Symbiosis. We use the actual conditioned hidden states, but DETACHED.
         # This forces the planner to predict real text representations without allowing the generator to cheat.
-        h_chunk_targets = torch.zeros(B, self.K, self.d_model, device=device)
+        h_chunk_targets = torch.zeros(B, self.K, self.d_model, device=device, dtype=prompt_embeds.dtype)
         for k in range(self.K):
             chunk_start = prompt_len + k * C
             chunk_end = min(prompt_len + (k + 1) * C, N)
