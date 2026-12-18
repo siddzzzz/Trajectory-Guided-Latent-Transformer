@@ -146,13 +146,13 @@ class ModernLatentPlanner(nn.Module):
         memory = self.encoder_norm(memory)
 
         pe_k = _sinusoidal_pe(self.K, self.d_model, device=x_prompt_embed.device, dtype=x_prompt_embed.dtype)
-        tgt = (self.Q_traj + pe_k).unsqueeze(0).expand(B, -1, -1)
+        tgt = (self.Q_traj + 0.1 * pe_k).unsqueeze(0).expand(B, -1, -1)
         cos_k, sin_k = self.query_rope(self.K, device=tgt.device, dtype=tgt.dtype, past_len=0)
 
         for layer in self.decoder_layers:
             tgt = layer(tgt, memory, cos_k, sin_k)
         z = self.decoder_norm(tgt)
-        return self.proj_out(z)
+        return F.layer_norm(self.proj_out(z), (self.d_model,))
 
 
 class ModernGeneratorDecoder(nn.Module):
@@ -228,13 +228,14 @@ class ModernGeneratorDecoder(nn.Module):
         g_seq: Optional[torch.Tensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         use_cache: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[List[Tuple[torch.Tensor, torch.Tensor]]]]:
         x = h_mid
         upper_kvs: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = [] if use_cache else None
         for i in range(self.split_idx, self.num_layers):
             past_kv = past_key_values[i] if past_key_values is not None else None
             g_arg = g_seq if self.layers[i].use_film else None
-            x, pkv = self.layers[i](x, cos, sin, g_seq=g_arg, past_kv=past_kv, use_cache=use_cache)
+            x, pkv = self.layers[i](x, cos, sin, g_seq=g_arg, past_kv=past_kv, use_cache=use_cache, attn_mask=attn_mask)
             if use_cache and upper_kvs is not None and pkv is not None:
                 upper_kvs.append(pkv)
         return self.norm_f(x), upper_kvs
@@ -284,12 +285,14 @@ class TGLModern(nn.Module):
         d_ff: int,
         num_layers: int,
         max_seq_len: int = 2048,
-        K: int = 16,
+        K: int = 8,
         planner_layers: int = 3,
         num_kv_heads: Optional[int] = None,
         dropout: float = 0.1,
         symbiosis_mode: str = "uncond_sg",
         temp: float = 0.07,
+        prompt_attn_drop_p: float = 0.0,
+        train_windows: int = 1,
     ):
         super().__init__()
         assert symbiosis_mode in self.VALID_SYMBIOSIS_MODES, f"Unknown symbiosis_mode: {symbiosis_mode}"
@@ -304,6 +307,8 @@ class TGLModern(nn.Module):
         self.planner_layers = planner_layers
         self.symbiosis_mode = symbiosis_mode
         self.temp = temp
+        self.prompt_attn_drop_p = float(prompt_attn_drop_p)
+        self.train_windows = max(1, int(train_windows))
 
         self.planner = ModernLatentPlanner(
             d_model=d_model,
@@ -323,24 +328,24 @@ class TGLModern(nn.Module):
             num_kv_heads=self.num_kv_heads,
             dropout=dropout,
         )
-        self.forecasting_head = nn.Sequential(
-            nn.Linear(d_model, d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-        )
+        self.forecasting_head = nn.Linear(d_model, d_model, bias=False)
 
         self.apply(self._init_weights)
         for pn, p in self.named_parameters():
             if pn.endswith("out_proj.weight") or pn.endswith("w_down.weight"):
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * max(1, num_layers)))
 
-        # Re-zero FiLM projections after global init so initial network behaves as identity mapping
+        # Near-identity FiLM projections (small std breaks zero-gradient symmetry at Step 1; biases & gates start at 0)
         for m in self.generator.modules():
             if isinstance(m, ModernDecoderBlock) and m.use_film:
-                nn.init.zeros_(m.film_1.weight)
+                nn.init.normal_(m.film_1.weight, mean=0.0, std=0.01)
                 nn.init.zeros_(m.film_1.bias)
-                nn.init.zeros_(m.film_2.weight)
+                nn.init.normal_(m.film_2.weight, mean=0.0, std=0.01)
                 nn.init.zeros_(m.film_2.bias)
+                nn.init.zeros_(m.film_gate_1.weight)
+                nn.init.zeros_(m.film_gate_1.bias)
+                nn.init.zeros_(m.film_gate_2.weight)
+                nn.init.zeros_(m.film_gate_2.bias)
 
         if symbiosis_mode == "ema":
             self.generator_ema: Optional[ModernGeneratorDecoder] = copy.deepcopy(self.generator)
@@ -373,46 +378,96 @@ class TGLModern(nn.Module):
         return self.planner(prompt_embeds)
 
     @staticmethod
+    def _build_window_specs(N: int, prompt_len: int, num_windows: int, K: int) -> List[Tuple[int, int, int, int]]:
+        """Computes (prompt_start, prompt_end, cont_start, cont_end) tuples for single- or multi-window training."""
+        if num_windows <= 1 or (N - prompt_len) < max(2 * K, 2):
+            return [(0, prompt_len, prompt_len, N)]
+        W = min(num_windows, max(1, (N - prompt_len) // max(K, 1)))
+        if W <= 1:
+            return [(0, prompt_len, prompt_len, N)]
+        span = (N - prompt_len) // W
+        specs: List[Tuple[int, int, int, int]] = []
+        for w in range(W):
+            c_start = prompt_len + w * span
+            c_end = N if w == W - 1 else c_start + span
+            p_end = c_start
+            p_start = c_start - prompt_len
+            specs.append((p_start, p_end, c_start, c_end))
+        return specs
+
+    @staticmethod
+    def _build_prompt_drop_mask(
+        B: int,
+        N: int,
+        window_specs: List[Tuple[int, int, int, int]],
+        drop_p: float,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        """Builds upper-layer causal mask that drops direct prompt-token attention for a random subset of batch items."""
+        if drop_p <= 0.0:
+            return None
+        drop_flags = torch.rand(B, device=device) < drop_p
+        if not drop_flags.any():
+            return None
+        base = torch.tril(torch.ones((N, N), dtype=torch.bool, device=device))
+        mask = base.unsqueeze(0).unsqueeze(0).expand(B, 1, N, N).clone()
+        for p_start, p_end, c_start, c_end in window_specs:
+            mask[drop_flags, :, c_start:c_end, p_start:p_end] = False
+        return mask
+
+    @staticmethod
+    def _fill_window_trajectory(
+        G_win: torch.Tensor,
+        g_seq: torch.Tensor,
+        boundary_targets: torch.Tensor,
+        c_start: int,
+        c_end: int,
+    ) -> int:
+        """Populates interpolated waypoint trajectory and boundary targets for [c_start, c_end)."""
+        B, K, _ = G_win.shape
+        device = G_win.device
+        L_r = max(1, c_end - c_start)
+        C = max(1, math.ceil(L_r / K))
+
+        t_resp = torch.arange(c_end - c_start, device=device)
+        if t_resp.numel() == 0:
+            return C
+
+        k_idx = torch.clamp(t_resp // C, max=K - 1)
+        k_prev = torch.clamp(k_idx - 1, min=0)
+        alpha = ((t_resp - k_idx * C).to(G_win.dtype) / float(C)).view(1, -1, 1)
+
+        G_k = G_win[:, k_idx, :]
+        G_prev = G_win[:, k_prev, :]
+        is_first = (k_idx == 0).view(1, -1, 1)
+        g_seq[:, c_start:c_end, :] = torch.where(is_first, G_k, (1.0 - alpha) * G_prev + alpha * G_k)
+
+        is_bound = ((t_resp == (k_idx + 1) * C - 1) & (k_idx < K - 1)).to(G_win.dtype)
+        boundary_targets[:, c_start:c_end] = is_bound.unsqueeze(0).expand(B, -1)
+        return C
+
+    @staticmethod
     def _build_training_trajectory(
         G: torch.Tensor,
         N: int,
         prompt_len: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """Vectorized construction of g_seq (B, N, d_model) and boundary_targets (B, N)."""
-        B, K, D = G.shape
+        B, _, D = G.shape
         device = G.device
-        L_r = max(1, N - prompt_len)
-        C = max(1, math.ceil(L_r / K))
-
         g_seq = torch.zeros(B, N, D, device=device, dtype=G.dtype)
         boundary_targets = torch.full((B, N), -1.0, device=device, dtype=G.dtype)
-
-        t_resp = torch.arange(N - prompt_len, device=device)
-        if t_resp.numel() == 0:
-            return g_seq, boundary_targets, C
-
-        k_idx = torch.clamp(t_resp // C, max=K - 1)
-        k_prev = torch.clamp(k_idx - 1, min=0)
-        alpha = ((t_resp - k_idx * C).to(G.dtype) / float(C)).view(1, -1, 1)
-
-        G_k = G[:, k_idx, :]
-        G_prev = G[:, k_prev, :]
-        is_first = (k_idx == 0).view(1, -1, 1)
-        g_resp = torch.where(is_first, G_k, (1.0 - alpha) * G_prev + alpha * G_k)
-        g_seq[:, prompt_len:, :] = g_resp
-
-        is_bound = ((t_resp == (k_idx + 1) * C - 1) & (k_idx < K - 1)).to(G.dtype)
-        boundary_targets[:, prompt_len:] = is_bound.unsqueeze(0).expand(B, -1)
+        C = TGLModern._fill_window_trajectory(G, g_seq, boundary_targets, prompt_len, N)
         return g_seq, boundary_targets, C
 
     @staticmethod
-    def _pool_chunk_states(hidden_seq: torch.Tensor, prompt_len: int, K: int, C: int) -> torch.Tensor:
-        """Mean-pools generator representations across each temporal chunk k in [0, K-1] (Eq. 6)."""
-        B, N, D = hidden_seq.shape
+    def _pool_chunk_states(hidden_seq: torch.Tensor, c_start: int, c_end: int, K: int, C: int) -> torch.Tensor:
+        """Mean-pools generator representations across each temporal chunk k in [0, K-1] within [c_start, c_end)."""
+        B, _, D = hidden_seq.shape
         h_chunks = hidden_seq.new_zeros(B, K, D)
         for k in range(K):
-            start = prompt_len + k * C
-            end = min(prompt_len + (k + 1) * C, N)
+            start = c_start + k * C
+            end = min(c_start + (k + 1) * C, c_end)
             if start < end:
                 h_chunks[:, k, :] = hidden_seq[:, start:end, :].mean(dim=1)
         return h_chunks
@@ -443,16 +498,38 @@ class TGLModern(nn.Module):
         B, N = idx.shape
         device = idx.device
 
-        # Shield token_embed from planner gradients so generator parameters never optimize InfoNCE directly
-        prompt_embeds = self.generator.token_embed(idx[:, :prompt_len]).detach()
-        G = self.planner(prompt_embeds)
-        G_used = self._corrupt_waypoints(G, ablation_mode)
+        window_specs = self._build_window_specs(N, prompt_len, self.train_windows, self.K)
+        W = len(window_specs)
 
-        g_seq, boundary_targets, C = self._build_training_trajectory(G_used, N=N, prompt_len=prompt_len)
+        # Stack all window prompts along batch dim cleanly: (W, B, prompt_len) -> (W * B, prompt_len)
+        prompt_ids_all = torch.cat([idx[:, p_s:p_e] for (p_s, p_e, _, _) in window_specs], dim=0)
+        # Shield token_embed from planner gradients so generator parameters never optimize InfoNCE directly
+        prompt_embeds = self.generator.token_embed(prompt_ids_all).detach()
+        G_flat = self.planner(prompt_embeds)  # (W * B, K, D)
+        G_all = G_flat.view(W, B, self.K, self.d_model).transpose(0, 1).contiguous()  # (B, W, K, D)
+
+        G_used_all = self._corrupt_waypoints(G_all.reshape(B * W, self.K, self.d_model), ablation_mode).view(
+            B, W, self.K, self.d_model
+        )
+
+        g_seq = torch.zeros(B, N, self.d_model, device=device, dtype=G_all.dtype)
+        boundary_targets = torch.full((B, N), -1.0, device=device, dtype=G_all.dtype)
+        chunk_sizes: List[int] = []
+        for w, (_, _, c_start, c_end) in enumerate(window_specs):
+            C_w = self._fill_window_trajectory(G_used_all[:, w, :, :], g_seq, boundary_targets, c_start, c_end)
+            chunk_sizes.append(C_w)
+
+        upper_attn_mask = (
+            self._build_prompt_drop_mask(B, N, window_specs, self.prompt_attn_drop_p, device)
+            if (self.training and self.prompt_attn_drop_p > 0.0 and ablation_mode is None)
+            else None
+        )
 
         # Split execution enables zero-leakage unconditioned targets from the exact same lower activations
         h_mid, cos, sin, _ = self.generator.forward_lower(idx, past_key_values=None, use_cache=False)
-        hidden_cond, _ = self.generator.forward_upper(h_mid, cos, sin, g_seq=g_seq, past_key_values=None, use_cache=False)
+        hidden_cond, _ = self.generator.forward_upper(
+            h_mid, cos, sin, g_seq=g_seq, past_key_values=None, use_cache=False, attn_mask=upper_attn_mask
+        )
         logits = self.generator.lm_head(hidden_cond)
         boundary_logits = self.generator.boundary_head(hidden_cond).squeeze(-1)
 
@@ -461,11 +538,19 @@ class TGLModern(nn.Module):
         loss_boundary = None
 
         if targets is not None:
-            loss_text = F.cross_entropy(
-                logits[:, prompt_len - 1 :, :].reshape(-1, logits.size(-1)),
-                targets[:, prompt_len - 1 :].reshape(-1),
-                ignore_index=-1,
-            )
+            if self.training:
+                loss_text = F.cross_entropy(
+                    logits.reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    ignore_index=-1,
+                )
+            else:
+                start_idx = max(0, min(prompt_len - 1, logits.size(1) - 1))
+                loss_text = F.cross_entropy(
+                    logits[:, start_idx:, :].reshape(-1, logits.size(-1)),
+                    targets[:, start_idx:].reshape(-1),
+                    ignore_index=-1,
+                )
 
             mask = boundary_targets != -1.0
             if mask.any():
@@ -479,14 +564,14 @@ class TGLModern(nn.Module):
                 if self.symbiosis_mode == "uncond_sg":
                     with torch.no_grad():
                         h_target_seq, _ = self.generator.forward_upper(
-                            h_mid.detach(), cos, sin, g_seq=None, past_key_values=None, use_cache=False
+                            h_mid.detach(), cos, sin, g_seq=None, past_key_values=None, use_cache=False, attn_mask=None
                         )
                 elif self.symbiosis_mode == "cond_sg":
                     h_target_seq = hidden_cond.detach()
                 elif self.symbiosis_mode == "no_sg":
                     # Gradients intentionally flow through h_mid -> lower & upper layers (anti-collapse ablation)
                     h_target_seq, _ = self.generator.forward_upper(
-                        h_mid, cos, sin, g_seq=None, past_key_values=None, use_cache=False
+                        h_mid, cos, sin, g_seq=None, past_key_values=None, use_cache=False, attn_mask=None
                     )
                 elif self.symbiosis_mode == "ema":
                     assert self.generator_ema is not None
@@ -497,16 +582,45 @@ class TGLModern(nn.Module):
                 else:
                     raise RuntimeError(f"Unhandled symbiosis_mode: {self.symbiosis_mode}")
 
-                h_chunk_targets = self._pool_chunk_states(h_target_seq, prompt_len=prompt_len, K=self.K, C=C)
-                g_proj = self.forecasting_head(G)
-                g_all = F.normalize(g_proj.reshape(B * self.K, -1), p=2, dim=-1)
-                h_all = F.normalize(h_chunk_targets.reshape(B * self.K, -1), p=2, dim=-1)
-                sim_matrix = torch.matmul(g_all, h_all.T) / self.temp
-                lbls = torch.arange(B * self.K, device=device)
-                # Explicit 1 / (B * K) normalization via reduction='mean' makes auxiliary scale invariant to K
-                loss_forecasting = F.cross_entropy(sim_matrix, lbls, reduction="mean")
+                h_windows = torch.stack(
+                    [
+                        self._pool_chunk_states(h_target_seq, c_start=c_start, c_end=c_end, K=self.K, C=chunk_sizes[w])
+                        for w, (_, _, c_start, c_end) in enumerate(window_specs)
+                    ],
+                    dim=1,
+                )  # (B, W, K, D)
 
-        return logits, G, boundary_logits, loss_text, loss_forecasting, loss_boundary
+                G_win_f = G_all.reshape(B * W, self.K, self.d_model).float()
+                h_win_f = h_windows.reshape(B * W, self.K, self.d_model).float()
+                # Mean-center targets across batch and horizon to eliminate the anisotropic Transformer representation cone
+                h_centered = h_win_f - h_win_f.mean(dim=(0, 1), keepdim=True)
+
+                g_proj = self.forecasting_head(G_all.reshape(B * W, self.K, self.d_model))
+                g_n = F.normalize(g_proj.float(), p=2, dim=-1)
+                h_n = F.normalize(h_centered, p=2, dim=-1)
+
+                sim_global = torch.matmul(
+                    g_n.reshape(B * W * self.K, -1), h_n.reshape(B * W * self.K, -1).T
+                ) / self.temp
+                lbls_global = torch.arange(B * W * self.K, device=device)
+                loss_global = F.cross_entropy(sim_global, lbls_global, reduction="mean")
+
+                sim_temp = torch.bmm(g_n, h_n.transpose(1, 2)) / self.temp
+                lbls_temp = torch.arange(self.K, device=device).unsqueeze(0).expand(B * W, -1)
+                loss_temp = F.cross_entropy(
+                    sim_temp.reshape(B * W * self.K, self.K), lbls_temp.reshape(B * W * self.K), reduction="mean"
+                )
+
+                # Explicit zero-mean centering and within-sequence temporal decorrelation directly on planner waypoints G
+                loss_center = G_win_f.mean(dim=(0, 1)).pow(2).mean()
+                g_raw_n = F.normalize(G_win_f, p=2, dim=-1)
+                gram = torch.bmm(g_raw_n, g_raw_n.transpose(1, 2))
+                eye_k = torch.eye(self.K, device=device, dtype=torch.bool).unsqueeze(0)
+                loss_decor = gram.masked_select(~eye_k).pow(2).mean() if self.K > 1 else logits.new_zeros(())
+
+                loss_forecasting = 0.5 * loss_global + 0.5 * loss_temp + 5.0 * loss_center + loss_decor
+
+        return logits, G_all[:, 0, :, :], boundary_logits, loss_text, loss_forecasting, loss_boundary
 
     @torch.no_grad()
     def generate(
