@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import time
+from typing import Optional
 
 import shutil
 import torch
@@ -34,16 +35,46 @@ class TokenChunkDataset(Dataset):
         return x, y
 
 
+def _encode_lines_chunked(tokenizer, lines, max_tokens: Optional[int] = None) -> list:
+    ids: list = []
+    batch: list = []
+    for line in lines:
+        if line:
+            batch.append(line)
+        if len(batch) >= 256:
+            ids.extend(tokenizer.encode("\n".join(batch) + "\n", add_special_tokens=False))
+            batch.clear()
+            if max_tokens is not None and len(ids) >= max_tokens:
+                return ids[:max_tokens]
+    if batch:
+        ids.extend(tokenizer.encode("\n".join(batch) + "\n", add_special_tokens=False))
+    if max_tokens is not None:
+        return ids[:max_tokens]
+    return ids
+
+
 def load_hf_splits(tokenizer, dataset_name: str, max_seq_len: int, max_tokens: int = 20_000_000):
     from datasets import load_dataset
 
+    os.makedirs("data", exist_ok=True)
     if dataset_name == "wikitext103":
-        ds_train = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")
-        ds_val = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
-        ds_test = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
-        train_ids = tokenizer.encode("\n".join(ds_train["text"]))[:max_tokens]
-        val_ids = tokenizer.encode("\n".join(ds_val["text"]))
-        test_ids = tokenizer.encode("\n".join(ds_test["text"]))
+        cache_path = os.path.join("data", f"qwen_wt103_{max_tokens // 1_000_000}m.pt")
+        if os.path.exists(cache_path):
+            print(f"[Cache] Loading tokenized Qwen WikiText-103 from {cache_path}...", flush=True)
+            cached = torch.load(cache_path, map_location="cpu", weights_only=False)
+            train_ids, val_ids, test_ids = cached["train"], cached["val"], cached["test"]
+        else:
+            print("Tokenizing WikiText-103 train/validation/test splits in chunks...", flush=True)
+            ds_train = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="train")
+            ds_val = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
+            ds_test = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="test")
+            train_ids = _encode_lines_chunked(tokenizer, ds_train["text"], max_tokens=max_tokens)
+            val_ids = _encode_lines_chunked(tokenizer, ds_val["text"], max_tokens=None)
+            test_ids = _encode_lines_chunked(tokenizer, ds_test["text"], max_tokens=None)
+            tmp_cache = cache_path + ".tmp"
+            torch.save({"train": train_ids, "val": val_ids, "test": test_ids}, tmp_cache)
+            os.replace(tmp_cache, cache_path)
+            print(f"[Cache] Saved Qwen WikiText-103 cache to {cache_path} ({len(train_ids):,} train tokens).", flush=True)
     else:
         data_files = [f"hf://datasets/Skylion007/openwebtext/plain_text/train-{i:05d}-of-00080.parquet" for i in range(2)]
         ds = load_dataset("parquet", data_files=data_files, split="train")
@@ -95,6 +126,8 @@ def main():
     parser.add_argument("--freeze_backbone", action="store_true", default=True)
     parser.add_argument("--unfreeze_backbone", action="store_true")
     parser.add_argument("--use_lora", action="store_true")
+    parser.add_argument("--disable_tgl", action="store_true", help="Disable TGL planner/FiLM for baseline Full or Pruned+LoRA runs")
+    parser.add_argument("--eval_only", action="store_true", help="Skip training and evaluate held-out test split directly")
     parser.add_argument("--batch_size", type=int, default=2)
     parser.add_argument("--accumulate_steps", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=3)
@@ -128,120 +161,142 @@ def main():
         keep_layers=args.keep_layers,
         freeze_backbone=not args.unfreeze_backbone,
         use_lora=args.use_lora,
+        disable_tgl=args.disable_tgl,
         torch_dtype=dtype,
     ).to(device)
 
+    total_params = sum(p.numel() for p in model.parameters())
     trainable = [p for p in model.parameters() if p.requires_grad]
-    print(f"Trainable parameters: {sum(p.numel() for p in trainable):,} / {sum(p.numel() for p in model.parameters()):,}")
-
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
-    steps_per_epoch = max(1, len(train_ds) // args.batch_size)
-    total_steps = max(1, (steps_per_epoch // args.accumulate_steps) * args.epochs)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
+    trainable_params = sum(p.numel() for p in trainable)
+    print(f"Trainable parameters: {trainable_params:,} / {total_params:,} (disable_tgl={args.disable_tgl}, use_lora={args.use_lora})", flush=True)
 
     os.makedirs(args.output_dir, exist_ok=True)
     best_val_ppl = float("inf")
     best_path = os.path.join(args.output_dir, "best_llm_tgl_adapter.pt")
     latest_path = os.path.join(args.output_dir, "latest_llm_tgl_adapter.pt")
 
-    start_epoch = 1
-    resume_step = 0
-    if not args.restart_fresh and args.drive_sync_dir:
-        for fname in ("latest_llm_tgl_adapter.pt", "best_llm_tgl_adapter.pt"):
-            lp = os.path.join(args.output_dir, fname)
-            dp = os.path.join(args.drive_sync_dir, fname)
-            if not os.path.exists(lp) and os.path.exists(dp):
-                print(f"[Drive Restore] Restoring {dp} -> {lp}")
-                shutil.copy2(dp, lp)
+    if not args.eval_only:
+        optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
+        steps_per_epoch = max(1, len(train_ds) // args.batch_size)
+        total_steps = max(1, (steps_per_epoch // args.accumulate_steps) * args.epochs)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
 
-    if not args.restart_fresh and os.path.exists(latest_path):
-        ckpt = torch.load(latest_path, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        if "scheduler_state_dict" in ckpt and ckpt["scheduler_state_dict"] is not None:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        best_val_ppl = ckpt.get("best_val_ppl", float("inf"))
-        saved_step = ckpt.get("step", -1)
-        if saved_step == -1:
-            start_epoch = ckpt["epoch"] + 1
-            resume_step = 0
-        else:
-            start_epoch = ckpt["epoch"]
-            resume_step = saved_step + 1
-        print(f"[Resume] Loaded LLM adapter state: Epoch {start_epoch}, Step {resume_step} (Best PPL: {best_val_ppl:.4f})")
+        start_epoch = 1
+        resume_step = 0
+        if not args.restart_fresh and args.drive_sync_dir:
+            for fname in ("latest_llm_tgl_adapter.pt", "best_llm_tgl_adapter.pt"):
+                lp = os.path.join(args.output_dir, fname)
+                dp = os.path.join(args.drive_sync_dir, fname)
+                if not os.path.exists(lp) and os.path.exists(dp):
+                    print(f"[Drive Restore] Restoring {dp} -> {lp}", flush=True)
+                    shutil.copy2(dp, lp)
 
-    def _save_adapter_state(cur_epoch: int, cur_step: int, is_best: bool = False):
-        state = {
-            "epoch": cur_epoch,
-            "step": cur_step,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "best_val_ppl": best_val_ppl,
-            "args": vars(args),
-        }
-        tmp = latest_path + ".tmp"
-        torch.save(state, tmp)
-        os.replace(tmp, latest_path)
-        atomic_copy_to_dir(latest_path, args.drive_sync_dir)
-        if is_best:
-            tmp_b = best_path + ".tmp"
-            torch.save(state, tmp_b)
-            os.replace(tmp_b, best_path)
-            atomic_copy_to_dir(best_path, args.drive_sync_dir)
+        if not args.restart_fresh and os.path.exists(latest_path):
+            ckpt = torch.load(latest_path, map_location=device)
+            model.load_state_dict(ckpt["model_state_dict"])
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt and ckpt["scheduler_state_dict"] is not None:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            best_val_ppl = ckpt.get("best_val_ppl", float("inf"))
+            saved_step = ckpt.get("step", -1)
+            if saved_step == -1:
+                start_epoch = ckpt["epoch"] + 1
+                resume_step = 0
+            else:
+                start_epoch = ckpt["epoch"]
+                resume_step = saved_step + 1
+            print(f"[Resume] Loaded LLM adapter state: Epoch {start_epoch}, Step {resume_step} (Best PPL: {best_val_ppl:.4f})", flush=True)
 
-    last_save_time = time.time()
-    for epoch in range(start_epoch, args.epochs + 1):
-        gen = torch.Generator().manual_seed(args.seed + epoch)
-        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, generator=gen)
-        model.train()
-        t0 = time.time()
-        optimizer.zero_grad(set_to_none=True)
-        cur_resume = resume_step if epoch == start_epoch else 0
-        last_done_step = cur_resume - 1
-        try:
-            for step, (x, y) in enumerate(train_loader):
-                if step < cur_resume:
-                    continue
-                x, y = x.to(device), y.to(device)
-                with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda" and dtype != torch.float32)):
-                    _, _, _, loss_text, loss_fore, loss_bound = model(x, prompt_len=args.prompt_len, targets=y)
-                    loss = (loss_text + args.lambda_fore * loss_fore + args.lambda_bound * loss_bound) / args.accumulate_steps
-                loss.backward()
-                if (step + 1) % args.accumulate_steps == 0 or (step + 1) == len(train_loader):
-                    nn.utils.clip_grad_norm_(trainable, 1.0)
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
+        def _save_adapter_state(cur_epoch: int, cur_step: int, is_best: bool = False):
+            state = {
+                "epoch": cur_epoch,
+                "step": cur_step,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "best_val_ppl": best_val_ppl,
+                "args": vars(args),
+            }
+            tmp = latest_path + ".tmp"
+            torch.save(state, tmp)
+            os.replace(tmp, latest_path)
+            atomic_copy_to_dir(latest_path, args.drive_sync_dir)
+            if is_best:
+                tmp_b = best_path + ".tmp"
+                torch.save(state, tmp_b)
+                os.replace(tmp_b, best_path)
+                atomic_copy_to_dir(best_path, args.drive_sync_dir)
 
-                last_done_step = step
-                s_trig = args.save_every_steps > 0 and (step + 1) % args.save_every_steps == 0
-                t_trig = args.save_every_minutes > 0 and (time.time() - last_save_time) >= args.save_every_minutes * 60.0
-                if s_trig or t_trig:
-                    _save_adapter_state(epoch, step, is_best=False)
-                    last_save_time = time.time()
-                    print(f"  [LLM Checkpoint] Saved Epoch {epoch} Step {step+1}")
-        except KeyboardInterrupt:
-            if last_done_step >= cur_resume:
-                print("\n[Interrupt] Saving LLM adapter recovery checkpoint...")
-                _save_adapter_state(epoch, last_done_step, is_best=False)
-            raise
+        last_save_time = time.time()
+        for epoch in range(start_epoch, args.epochs + 1):
+            gen = torch.Generator().manual_seed(args.seed + epoch)
+            train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True, generator=gen)
+            model.train()
+            t0 = time.time()
+            optimizer.zero_grad(set_to_none=True)
+            cur_resume = resume_step if epoch == start_epoch else 0
+            last_done_step = cur_resume - 1
+            total_epoch_steps = len(train_loader)
+            try:
+                for step, (x, y) in enumerate(train_loader):
+                    if step < cur_resume:
+                        continue
+                    x, y = x.to(device), y.to(device)
+                    with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda" and dtype != torch.float32)):
+                        _, _, _, loss_text, loss_fore, loss_bound = model(x, prompt_len=args.prompt_len, targets=y)
+                        loss = (loss_text + args.lambda_fore * loss_fore + args.lambda_bound * loss_bound) / args.accumulate_steps
+                    loss.backward()
+                    if (step + 1) % args.accumulate_steps == 0 or (step + 1) == total_epoch_steps:
+                        nn.utils.clip_grad_norm_(trainable, 1.0)
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
 
-        val_metrics = eval_split_ppl(model, val_loader, device, args.prompt_len, dtype)
-        print(f"Epoch {epoch} ({time.time() - t0:.1f}s) | Val PPL: {val_metrics['perplexity']:.4f}")
-        is_best = val_metrics["perplexity"] < best_val_ppl
-        if is_best:
-            best_val_ppl = val_metrics["perplexity"]
-        _save_adapter_state(epoch, -1, is_best=is_best)
+                    if step % 50 == 0 or (step + 1) == total_epoch_steps:
+                        elapsed = max(1e-6, time.time() - t0)
+                        sps = (step - cur_resume + 1) / elapsed
+                        vram = torch.cuda.max_memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
+                        print(
+                            f"  [Epoch {epoch} Step {step+1:5d}/{total_epoch_steps}] "
+                            f"Text: {float(loss_text.item()):.4f} | Fore: {float(loss_fore.item()):.4f} | "
+                            f"Speed: {sps:.2f} steps/s | VRAM: {vram:.2f} GB",
+                            flush=True,
+                        )
 
-    if os.path.exists(best_path):
-        ckpt = torch.load(best_path, map_location=device)
-        model.load_state_dict(ckpt["model_state_dict"])
+                    last_done_step = step
+                    s_trig = args.save_every_steps > 0 and (step + 1) % args.save_every_steps == 0
+                    t_trig = args.save_every_minutes > 0 and (time.time() - last_save_time) >= args.save_every_minutes * 60.0
+                    if s_trig or t_trig:
+                        _save_adapter_state(epoch, step, is_best=False)
+                        last_save_time = time.time()
+                        print(f"  [LLM Checkpoint] Saved Epoch {epoch} Step {step+1}", flush=True)
+            except KeyboardInterrupt:
+                if last_done_step >= cur_resume:
+                    print("\n[Interrupt] Saving LLM adapter recovery checkpoint...", flush=True)
+                    _save_adapter_state(epoch, last_done_step, is_best=False)
+                raise
+
+            val_metrics = eval_split_ppl(model, val_loader, device, args.prompt_len, dtype)
+            print(f"Epoch {epoch} ({time.time() - t0:.1f}s) | Val PPL: {val_metrics['perplexity']:.4f}", flush=True)
+            is_best = val_metrics["perplexity"] < best_val_ppl
+            if is_best:
+                best_val_ppl = val_metrics["perplexity"]
+            _save_adapter_state(epoch, -1, is_best=is_best)
+
+        if os.path.exists(best_path):
+            ckpt = torch.load(best_path, map_location=device)
+            model.load_state_dict(ckpt["model_state_dict"])
+
     test_metrics = eval_split_ppl(model, test_loader, device, args.prompt_len, dtype)
     peak_vram = torch.cuda.max_memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
     summary = {
         "base_model": args.base_model,
         "keep_layers": args.keep_layers,
+        "disable_tgl": args.disable_tgl,
+        "use_lora": args.use_lora,
+        "eval_only": args.eval_only,
+        "total_params": total_params,
+        "trainable_params": trainable_params,
         "best_val_ppl": best_val_ppl,
         "test_ppl": test_metrics["perplexity"],
         "peak_vram_gb": peak_vram,
@@ -250,7 +305,7 @@ def main():
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=4)
     atomic_copy_to_dir(summary_path, args.drive_sync_dir)
-    print("Final LLM Adapter Summary:", summary)
+    print("Final LLM Adapter Summary:", summary, flush=True)
 
 
 if __name__ == "__main__":
