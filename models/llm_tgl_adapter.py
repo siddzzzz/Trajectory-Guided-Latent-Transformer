@@ -14,11 +14,20 @@ from .tgl_modern import ModernLatentPlanner
 
 
 def _resolve_transformer_core(base_model: nn.Module):
-    """Resolves (embed_tokens, decoder_layers, final_norm) across Llama/Qwen2/Mistral HF models."""
-    core = getattr(base_model, "model", base_model)
-    if hasattr(core, "layers") and hasattr(core, "embed_tokens"):
-        norm = getattr(core, "norm", None)
-        return core, core.embed_tokens, core.layers, norm
+    """Resolves (core, embed_tokens, decoder_layers, final_norm) across HF and PEFT-wrapped CausalLMs."""
+    queue: List[nn.Module] = [base_model]
+    visited = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in visited:
+            continue
+        visited.add(id(cur))
+        if hasattr(cur, "layers") and hasattr(cur, "embed_tokens"):
+            return cur, cur.embed_tokens, cur.layers, getattr(cur, "norm", None)
+        for attr in ("model", "base_model", "module"):
+            nxt = getattr(cur, attr, None)
+            if isinstance(nxt, nn.Module) and id(nxt) not in visited:
+                queue.append(nxt)
     raise ValueError(
         "Unsupported CausalLM structure. Expected attributes `model.embed_tokens` and `model.layers`."
     )
@@ -42,6 +51,7 @@ class PretrainedLLMTGLAdapter(nn.Module):
         lora_r: int = 16,
         dropout: float = 0.1,
         temp: float = 0.07,
+        disable_tgl: bool = False,
         base_model_override: Optional[nn.Module] = None,
         torch_dtype: Optional[torch.dtype] = None,
     ):
@@ -50,6 +60,7 @@ class PretrainedLLMTGLAdapter(nn.Module):
         self.K = K
         self.planner_layers = planner_layers
         self.temp = temp
+        self.disable_tgl = disable_tgl
 
         if base_model_override is not None:
             self.backbone = base_model_override
@@ -100,34 +111,37 @@ class PretrainedLLMTGLAdapter(nn.Module):
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
             )
             self.backbone = get_peft_model(self.backbone, lora_cfg)
+            if hasattr(self.backbone, "enable_input_require_grads"):
+                self.backbone.enable_input_require_grads()
             core, self.embed_tokens, self.layers, _ = _resolve_transformer_core(self.backbone)
-
-        self.planner = ModernLatentPlanner(
-            d_model=self.d_model,
-            num_heads=planner_heads,
-            d_ff=planner_ff,
-            num_layers=planner_layers,
-            K=K,
-            dropout=dropout,
-        )
-        self.forecasting_head = nn.Sequential(
-            nn.Linear(self.d_model, self.d_model),
-            nn.GELU(),
-            nn.Linear(self.d_model, self.d_model),
-        )
-        self.boundary_head = nn.Linear(self.d_model, 1)
-
-        # Zero-initialized FiLM modulators for upper half of active LLM layers
-        num_modulated = self.num_layers - self.split_idx
-        self.film_attn = nn.ModuleList([nn.Linear(self.d_model, 2 * self.d_model) for _ in range(num_modulated)])
-        self.film_ffn = nn.ModuleList([nn.Linear(self.d_model, 2 * self.d_model) for _ in range(num_modulated)])
-        for m in list(self.film_attn) + list(self.film_ffn):
-            nn.init.zeros_(m.weight)
-            nn.init.zeros_(m.bias)
 
         self._active_g_seq: Optional[torch.Tensor] = None
         self._hook_handles: List[Any] = []
-        self._register_film_hooks()
+        if not self.disable_tgl:
+            self.planner = ModernLatentPlanner(
+                d_model=self.d_model,
+                num_heads=planner_heads,
+                d_ff=planner_ff,
+                num_layers=planner_layers,
+                K=K,
+                dropout=dropout,
+            )
+            self.forecasting_head = nn.Sequential(
+                nn.Linear(self.d_model, self.d_model),
+                nn.GELU(),
+                nn.Linear(self.d_model, self.d_model),
+            )
+            self.boundary_head = nn.Linear(self.d_model, 1)
+
+            # Zero-initialized FiLM modulators for upper half of active LLM layers
+            num_modulated = self.num_layers - self.split_idx
+            self.film_attn = nn.ModuleList([nn.Linear(self.d_model, 2 * self.d_model) for _ in range(num_modulated)])
+            self.film_ffn = nn.ModuleList([nn.Linear(self.d_model, 2 * self.d_model) for _ in range(num_modulated)])
+            for m in list(self.film_attn) + list(self.film_ffn):
+                nn.init.zeros_(m.weight)
+                nn.init.zeros_(m.bias)
+
+            self._register_film_hooks()
 
     def _register_film_hooks(self):
         for h in self._hook_handles:
@@ -147,9 +161,10 @@ class PretrainedLLMTGLAdapter(nn.Module):
                         g = self._active_g_seq
                         if g.size(1) != out.size(1):
                             g = g[:, -out.size(1) :, :]
-                        g = g.to(device=out.device, dtype=out.dtype)
+                        w_dtype = next(proj_module.parameters()).dtype
+                        g = g.to(device=out.device, dtype=w_dtype)
                         gamma, beta = proj_module(g).chunk(2, dim=-1)
-                        return out * (1.0 + gamma) + beta
+                        return out * (1.0 + gamma.to(out.dtype)) + beta.to(out.dtype)
                     return _hook
 
                 self._hook_handles.append(ln_1.register_forward_hook(_make_hook(self.film_attn[mod_idx])))
@@ -161,9 +176,10 @@ class PretrainedLLMTGLAdapter(nn.Module):
                         g = self._active_g_seq
                         if g.size(1) != out.size(1):
                             g = g[:, -out.size(1) :, :]
-                        g = g.to(device=out.device, dtype=out.dtype)
+                        w_dtype = next(proj_module.parameters()).dtype
+                        g = g.to(device=out.device, dtype=w_dtype)
                         gamma, beta = proj_module(g).chunk(2, dim=-1)
-                        return out * (1.0 + gamma) + beta
+                        return out * (1.0 + gamma.to(out.dtype)) + beta.to(out.dtype)
                     return _hook
 
                 self._hook_handles.append(ln_2.register_forward_hook(_make_hook_ffn(self.film_ffn[mod_idx])))
@@ -207,6 +223,25 @@ class PretrainedLLMTGLAdapter(nn.Module):
         targets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         B, N = idx.shape
+        if self.disable_tgl:
+            outputs = self.backbone(input_ids=idx, use_cache=False)
+            logits = outputs.logits
+            loss_text = None
+            loss_forecasting = None
+            loss_boundary = None
+            if targets is not None:
+                start_idx = max(0, min(prompt_len - 1, logits.size(1) - 1))
+                loss_text = F.cross_entropy(
+                    logits[:, start_idx:, :].reshape(-1, logits.size(-1)),
+                    targets[:, start_idx:].reshape(-1),
+                    ignore_index=-1,
+                )
+                loss_forecasting = logits.new_zeros(())
+                loss_boundary = logits.new_zeros(())
+            dummy_G = logits.new_zeros((B, self.K, self.d_model))
+            dummy_b = logits.new_zeros((B, N))
+            return logits, dummy_G, dummy_b, loss_text, loss_forecasting, loss_boundary
+
         G = self.encode_prompt_waypoints(idx[:, :prompt_len])
         g_seq, boundary_targets, C = self._build_trajectory(G, N=N, prompt_len=prompt_len)
 
@@ -252,12 +287,28 @@ class PretrainedLLMTGLAdapter(nn.Module):
                 if start < end:
                     h_chunks[:, k, :] = h_uncond[:, start:end, :].mean(dim=1).to(G.dtype)
 
+            h_chunks_f = h_chunks.float()
+            h_centered = h_chunks_f - h_chunks_f.mean(dim=(0, 1), keepdim=True)
+            G_f = G.float()
+
             g_proj = self.forecasting_head(G)
-            g_all = F.normalize(g_proj.reshape(B * self.K, -1), p=2, dim=-1)
-            h_all = F.normalize(h_chunks.reshape(B * self.K, -1), p=2, dim=-1)
-            sim_matrix = torch.matmul(g_all, h_all.T) / self.temp
-            lbls = torch.arange(B * self.K, device=idx.device)
-            loss_forecasting = F.cross_entropy(sim_matrix, lbls, reduction="mean")
+            g_n = F.normalize(g_proj.float(), p=2, dim=-1)
+            h_n = F.normalize(h_centered, p=2, dim=-1)
+            sim_global = torch.matmul(g_n.reshape(B * self.K, -1), h_n.reshape(B * self.K, -1).T) / self.temp
+            lbls_global = torch.arange(B * self.K, device=idx.device)
+            loss_global = F.cross_entropy(sim_global, lbls_global, reduction="mean")
+
+            sim_temp = torch.bmm(g_n, h_n.transpose(1, 2)) / self.temp
+            lbls_temp = torch.arange(self.K, device=idx.device).unsqueeze(0).expand(B, -1)
+            loss_temp = F.cross_entropy(sim_temp.reshape(B * self.K, self.K), lbls_temp.reshape(B * self.K), reduction="mean")
+
+            loss_center = G_f.mean(dim=(0, 1)).pow(2).mean()
+            g_raw_n = F.normalize(G_f, p=2, dim=-1)
+            gram = torch.bmm(g_raw_n, g_raw_n.transpose(1, 2))
+            eye_k = torch.eye(self.K, device=idx.device, dtype=torch.bool).unsqueeze(0)
+            loss_decor = gram.masked_select(~eye_k).pow(2).mean() if self.K > 1 else logits.new_zeros(())
+
+            loss_forecasting = 0.5 * loss_global + 0.5 * loss_temp + loss_center + loss_decor
 
         return logits, G, boundary_logits, loss_text, loss_forecasting, loss_boundary
 
