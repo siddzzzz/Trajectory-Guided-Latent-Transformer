@@ -25,3 +25,9 @@ ablation_results.txt
 plots_l4/
 TGL_Code_Supplement/
 __pycache__/
+*.pyc
+rebuttal_*
+confidential_message_to_ac.txt
+test_r2.txt
+verify_rebuttal.py
+run_all_rebuttal_experiments.py
