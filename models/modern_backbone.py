@@ -156,6 +156,7 @@ class CausalSelfAttentionKV(nn.Module):
         past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
         is_causal: bool = True,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         B, T_q, _ = x.shape
         q = self.W_Q(x).view(B, T_q, self.num_heads, self.head_dim).transpose(1, 2)
@@ -183,7 +184,9 @@ class CausalSelfAttentionKV(nn.Module):
         drop_p = self.dropout_p if self.training else 0.0
         T_k = k_attn.size(2)
 
-        if not is_causal:
+        if attn_mask is not None:
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
+        elif not is_causal:
             out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=None, dropout_p=drop_p, is_causal=False)
         elif past_len == 0:
             out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=None, dropout_p=drop_p, is_causal=True)
@@ -194,8 +197,8 @@ class CausalSelfAttentionKV(nn.Module):
             # Chunked prefill with cache: allow attending to all past tokens + causal within new chunk
             q_pos = torch.arange(past_len, past_len + T_q, device=x.device).unsqueeze(1)
             k_pos = torch.arange(0, T_k, device=x.device).unsqueeze(0)
-            attn_mask = k_pos <= q_pos  # bool (T_q, T_k), True = attend
-            out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
+            causal_chunk_mask = k_pos <= q_pos  # bool (T_q, T_k), True = attend
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=causal_chunk_mask, dropout_p=drop_p, is_causal=False)
 
         out = out.transpose(1, 2).contiguous().view(B, T_q, self.d_model)
         return self.proj_dropout(self.out_proj(out)), present_kv
@@ -223,10 +226,16 @@ class ModernDecoderBlock(nn.Module):
         if use_film:
             self.film_1 = nn.Linear(d_model, 2 * d_model)
             self.film_2 = nn.Linear(d_model, 2 * d_model)
+            self.film_gate_1 = nn.Linear(d_model, 1)
+            self.film_gate_2 = nn.Linear(d_model, 1)
             nn.init.zeros_(self.film_1.weight)
             nn.init.zeros_(self.film_1.bias)
             nn.init.zeros_(self.film_2.weight)
             nn.init.zeros_(self.film_2.bias)
+            nn.init.zeros_(self.film_gate_1.weight)
+            nn.init.zeros_(self.film_gate_1.bias)
+            nn.init.zeros_(self.film_gate_2.weight)
+            nn.init.zeros_(self.film_gate_2.bias)
 
     def forward(
         self,
@@ -236,18 +245,29 @@ class ModernDecoderBlock(nn.Module):
         g_seq: Optional[torch.Tensor] = None,
         past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         use_cache: bool = False,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         if self.use_film and g_seq is not None:
+            gate_1 = torch.sigmoid(self.film_gate_1(x))
             gamma_1, beta_1 = self.film_1(g_seq).chunk(2, dim=-1)
-            x_norm_1 = fused_rmsnorm_film(x, self.rms_1.weight, gamma_1, beta_1, eps=self.rms_1.eps)
-            attn_out, present_kv = self.attn(x_norm_1, cos, sin, past_kv=past_kv, use_cache=use_cache, is_causal=True)
+            x_norm_1 = fused_rmsnorm_film(
+                x, self.rms_1.weight, gate_1 * gamma_1, gate_1 * beta_1, eps=self.rms_1.eps
+            )
+            attn_out, present_kv = self.attn(
+                x_norm_1, cos, sin, past_kv=past_kv, use_cache=use_cache, is_causal=True, attn_mask=attn_mask
+            )
             x = x + attn_out
 
+            gate_2 = torch.sigmoid(self.film_gate_2(x))
             gamma_2, beta_2 = self.film_2(g_seq).chunk(2, dim=-1)
-            x_norm_2 = fused_rmsnorm_film(x, self.rms_2.weight, gamma_2, beta_2, eps=self.rms_2.eps)
+            x_norm_2 = fused_rmsnorm_film(
+                x, self.rms_2.weight, gate_2 * gamma_2, gate_2 * beta_2, eps=self.rms_2.eps
+            )
             x = x + self.ff(x_norm_2)
         else:
-            attn_out, present_kv = self.attn(self.rms_1(x), cos, sin, past_kv=past_kv, use_cache=use_cache, is_causal=True)
+            attn_out, present_kv = self.attn(
+                self.rms_1(x), cos, sin, past_kv=past_kv, use_cache=use_cache, is_causal=True, attn_mask=attn_mask
+            )
             x = x + attn_out
             x = x + self.ff(self.rms_2(x))
         return x, present_kv
@@ -466,7 +486,7 @@ MODERN_PRESETS: Dict[str, Dict] = {
         "d_ff": 2752,
         "num_layers": 12,
         "planner_layers": 3,
-        "K": 16,
+        "K": 8,
         "max_seq_len": 1024,
     },
     "82M_ablation_base": {
@@ -525,7 +545,7 @@ MODERN_PRESETS: Dict[str, Dict] = {
         "d_ff": 2048,
         "num_layers": 12,
         "planner_layers": 3,
-        "K": 16,
+        "K": 8,
         "max_seq_len": 1024,
     },
 }
