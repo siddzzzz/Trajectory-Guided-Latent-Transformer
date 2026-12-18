@@ -8,6 +8,7 @@ import shutil
 import argparse
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Sampler
 from torch.amp import GradScaler, autocast
 
@@ -370,31 +371,44 @@ def evaluate_model(model, dataloader, device, model_type, prompt_len):
     model.eval()
     total_loss = 0.0
     total_loss_text = 0.0
-    
+    total_full_loss = 0.0
+    has_full_loss = False
+
     for x, y in dataloader:
         x, y = x.to(device), y.to(device)
-        
+
         if model_type in ('baseline', 'baseline_modern'):
-            _, loss = model(x, targets=y)
-            loss_text = loss.mean()
-        else: # tgl, tgl_v2, tgl_modern
+            logits, full_loss = model(x, targets=y)
+            start_idx = max(0, min(prompt_len - 1, logits.size(1) - 1))
+            loss_text = F.cross_entropy(
+                logits[:, start_idx:, :].reshape(-1, logits.size(-1)),
+                y[:, start_idx:].reshape(-1),
+                ignore_index=-1,
+            )
+            total_full_loss += full_loss.mean().item()
+            has_full_loss = True
+        else:  # tgl, tgl_v2, tgl_modern
             _, _, _, loss_text, _, _ = model(x, prompt_len, targets=y)
             loss_text = loss_text.mean()
-            
+
         loss = loss_text
-            
+
         total_loss += loss.item()
         total_loss_text += loss_text.item()
-        
+
     num_steps = len(dataloader)
     avg_loss_text = total_loss_text / num_steps
     perplexity = math.exp(avg_loss_text) if avg_loss_text < 20 else float('inf')
-    
-    return {
+
+    result = {
         'loss': total_loss / num_steps,
         'text_loss': avg_loss_text,
-        'perplexity': perplexity
+        'perplexity': perplexity,
     }
+    if has_full_loss:
+        avg_full = total_full_loss / num_steps
+        result['full_perplexity'] = math.exp(avg_full) if avg_full < 20 else float('inf')
+    return result
 
 def main(args):
     # Set random seed for reproducibility and deterministic resumption
@@ -411,9 +425,13 @@ def main(args):
         
     if args.preset:
         preset_cfg = MODERN_PRESETS[args.preset]
+        explicit_flags = {tok.split("=")[0].lstrip("-") for tok in sys.argv[1:] if tok.startswith("--")}
         for k, v in preset_cfg.items():
-            setattr(args, k, v)
-        print(f"Applied preset '{args.preset}': {preset_cfg}")
+            if k not in explicit_flags:
+                if k == "num_kv_heads" and "num_heads" in explicit_flags:
+                    continue
+                setattr(args, k, v)
+        print(f"Applied preset '{args.preset}' (preserving explicit CLI overrides): {preset_cfg}")
 
     # Load dataset (plus held-out test split when requested)
     if args.eval_test:
@@ -476,6 +494,8 @@ def main(args):
             num_kv_heads=args.num_kv_heads,
             dropout=args.dropout,
             symbiosis_mode=args.symbiosis_mode,
+            prompt_attn_drop_p=args.prompt_attn_drop_p,
+            train_windows=args.train_windows,
         ).to(device)
     else:
         model = TGLTransformerV2(
@@ -754,12 +774,15 @@ def main(args):
             'model_type': args.model_type,
             'preset': args.preset,
             'symbiosis_mode': args.symbiosis_mode if args.model_type == 'tgl_modern' else None,
+            'prompt_attn_drop_p': args.prompt_attn_drop_p if args.model_type == 'tgl_modern' else None,
+            'train_windows': args.train_windows if args.model_type == 'tgl_modern' else None,
             'seed': args.seed,
             'total_params': total_params,
             'active_params': trainable_params,
             'kv_cache_bytes_per_token': kv_bytes,
             'best_val_perplexity': best_val_perp,
             'test_perplexity': test_results['perplexity'],
+            'test_full_perplexity': test_results.get('full_perplexity'),
             'test_text_loss': test_results['text_loss'],
             'peak_train_vram_gb': get_gpu_memory(),
         }
@@ -816,5 +839,7 @@ if __name__ == '__main__':
     
     parser.add_argument('--lambda_fore', type=float, default=0.1, help="Weight for forecasting loss")
     parser.add_argument('--lambda_bound', type=float, default=0.05, help="Weight for boundary loss")
+    parser.add_argument('--prompt_attn_drop_p', type=float, default=0.0, help="Upper-layer prompt-attention dropout probability during TGL training")
+    parser.add_argument('--train_windows', type=int, default=1, help="Number of planning windows per training sequence in TGLModern")
     args = parser.parse_args()
     main(args)
