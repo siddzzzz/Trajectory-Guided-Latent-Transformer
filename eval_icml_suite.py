@@ -268,9 +268,11 @@ def run_e2_long_context(
             p_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
             rng = torch.Generator(device=device).manual_seed(seed + idx_p)
             if isinstance(model, TGLModern):
+                c_size = 56 if max_len >= 512 else 32
+                p_ctx = 128 if max_len >= 512 else 64
                 out_ids, tel = model.generate(
                     p_tensor, max_new_tokens=max_len, temperature=0.8, top_k=40,
-                    rng_generator=rng, boundary_mode="dynamic", chunk_size=32
+                    rng_generator=rng, boundary_mode="dynamic", chunk_size=c_size, planner_ctx_len=p_ctx
                 )
                 boundaries = tel["window_boundaries"][0]
             else:
@@ -467,6 +469,29 @@ def run_e3_steering_and_probing(
     topic_flip_intv = float(np.mean(sim_intv_tgt > sim_intv_src)) * 100.0
     topic_flip_orig = float(np.mean(sim_orig_tgt > sim_orig_src)) * 100.0
 
+    # Capture up to 5 diverse qualitative steering examples for downstream inspection/panels
+    steering_samples: List[Dict[str, Any]] = []
+    seen_domains = set()
+    ranked_indices = np.argsort(-deltas).tolist()
+    for r_idx in ranked_indices:
+        (dom_a, p_a), (dom_b, p_b) = pairs[r_idx]
+        if dom_a in seen_domains and len(ranked_indices) > 5:
+            continue
+        seen_domains.add(dom_a)
+        steering_samples.append({
+            "dom_a": dom_a,
+            "dom_b": dom_b,
+            "prompt_a": p_a,
+            "prompt_b": p_b,
+            "orig_suffix": orig_suffixes[r_idx][:600],
+            "intv_suffix": intv_suffixes[r_idx][:600],
+            "delta_sim": float(deltas[r_idx]),
+            "sim_orig_tgt": float(sim_orig_tgt[r_idx]),
+            "sim_intv_tgt": float(sim_intv_tgt[r_idx]),
+        })
+        if len(steering_samples) >= 5:
+            break
+
     # Future-Segment Linear Probing: probe unseen-prompt waypoints G[:, k, :] vs prompt-mean vs shuffled G
     probe_templates = [
         "{p}",
@@ -541,6 +566,7 @@ def run_e3_steering_and_probing(
             "shuffled_waypoints": _run_probe(X_shuf_arr),
             "prompt_mean_embed": _run_probe(X_pm_arr),
         },
+        "steering_samples": steering_samples,
     }
 
 
@@ -563,43 +589,98 @@ def run_e4_diagnostics(
     device: torch.device,
     seq_len: int = 128,
     prompt_len: int = 32,
+    test_loader=None,
+    max_batches: int = 32,
 ) -> Dict[str, Any]:
     """E4: Latent Space Variance, Off-Diagonal Cosine, Waypoint Rank, Generator Rank & Corruptions."""
     tgl_model.eval()
-    G_list, H_list = [], []
-    batch_tokens = []
-    for _, p_str in DOMAIN_PROMPTS:
-        ids = tokenizer.encode(p_str)
-        if len(ids) < seq_len:
-            pad_needed = seq_len - len(ids)
-            ids = ids + [ids[-1] if ids else 0] * pad_needed
-        else:
-            ids = ids[:seq_len]
-        batch_tokens.append(ids)
+    if test_loader is not None:
+        batches = []
+        for bi, b in enumerate(test_loader):
+            if bi >= max_batches:
+                break
+            batches.append(b)
+    else:
+        batch_tokens = []
+        for _, p_str in DOMAIN_PROMPTS:
+            ids = tokenizer.encode(p_str)
+            if len(ids) < seq_len:
+                ids = ids + [ids[-1] if ids else 0] * (seq_len - len(ids))
+            else:
+                ids = ids[:seq_len]
+            batch_tokens.append(ids)
+        idx_fallback = torch.tensor(batch_tokens, dtype=torch.long)
+        tgt_fallback = torch.roll(idx_fallback, shifts=-1, dims=1)
+        tgt_fallback[:, -1] = -1
+        batches = [(idx_fallback, tgt_fallback)]
 
-    idx = torch.tensor(batch_tokens, dtype=torch.long, device=device)
-    p_len = min(prompt_len, seq_len - tgl_model.K)
-    logits, G, _, loss_norm, _, _ = tgl_model(idx, prompt_len=p_len, targets=idx)
-    G_norm = F.normalize(G, p=2, dim=-1)
-    cos_mats = torch.bmm(G_norm, G_norm.transpose(1, 2))
-    eye = torch.eye(tgl_model.K, device=device).bool().unsqueeze(0)
-    off_diag_cos = float(cos_mats.masked_select(~eye).mean().item())
+    losses = {m: 0.0 for m in ("normal", "zero", "random", "shuffle", "cross_swap")}
+    G_all, H_all, cos_all, var_list, l2_list = [], [], [], [], []
+    g_ret_acc, t_ret_acc, n_batches = 0.0, 0.0, 0
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
-    h_mid, cos_r, sin_r, _ = tgl_model.generator.forward_lower(idx, past_key_values=None, use_cache=False)
-    hidden, _ = tgl_model.generator.forward_upper(h_mid, cos_r, sin_r, g_seq=None, past_key_values=None, use_cache=False)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        for x, y in batches:
+            x, y = x.to(device), y.to(device)
+            B_cur, N_cur = x.shape
+            p_len = min(prompt_len, N_cur - tgl_model.K)
 
-    corruptions = {}
-    for mode in (None, "zero", "random", "shuffle"):
-        label = mode if mode is not None else "normal"
-        _, _, _, l_txt, _, _ = tgl_model(idx, prompt_len=p_len, targets=idx, ablation_mode=mode)
-        corruptions[label] = float(math.exp(min(float(l_txt.item()), 20.0)))
+            for mode in (None, "zero", "random", "shuffle"):
+                label = mode if mode is not None else "normal"
+                _, G_cur, _, l_txt, _, _ = tgl_model(x, prompt_len=p_len, targets=y, ablation_mode=mode)
+                losses[label] += float(l_txt.item())
 
+            _, G, _, _, _, _ = tgl_model(x, prompt_len=p_len, targets=y)
+            G_f = G.float()
+            var_list.append(float(G_f.var(dim=0).mean().item()))
+            l2_list.append(float(torch.norm(G_f, dim=-1).mean().item()))
+
+            G_norm = F.normalize(G_f, p=2, dim=-1)
+            cos_mats = torch.bmm(G_norm, G_norm.transpose(1, 2))
+            eye = torch.eye(tgl_model.K, device=device).bool().unsqueeze(0)
+            cos_all.append(float(cos_mats.masked_select(~eye).mean().item()))
+
+            h_mid, cos_r, sin_r, _ = tgl_model.generator.forward_lower(x, past_key_values=None, use_cache=False)
+            hidden, _ = tgl_model.generator.forward_upper(h_mid, cos_r, sin_r, g_seq=None, past_key_values=None, use_cache=False)
+
+            G_swap = torch.roll(G, shifts=1, dims=0) if B_cur > 1 else G
+            g_swap_seq, _, C_e4 = tgl_model._build_training_trajectory(G_swap, N=N_cur, prompt_len=p_len)
+            hu_swap, _ = tgl_model.generator.forward_upper(h_mid, cos_r, sin_r, g_seq=g_swap_seq, past_key_values=None, use_cache=False)
+            logits_swap = tgl_model.generator.lm_head(hu_swap)
+            l_swap = F.cross_entropy(
+                logits_swap[:, p_len - 1 :, :].reshape(-1, logits_swap.size(-1)),
+                y[:, p_len - 1 :].reshape(-1),
+                ignore_index=-1,
+            )
+            losses["cross_swap"] += float(l_swap.item())
+
+            H_uncond = tgl_model._pool_chunk_states(hidden, c_start=p_len, c_end=N_cur, K=tgl_model.K, C=C_e4).float()
+            H_c = H_uncond - H_uncond.mean(dim=(0, 1), keepdim=True)
+            g_n = F.normalize(tgl_model.forecasting_head(G).float(), p=2, dim=-1)
+            h_n = F.normalize(H_c, p=2, dim=-1)
+            K_e4 = tgl_model.K
+            g_sim = torch.matmul(g_n.reshape(B_cur * K_e4, -1), h_n.reshape(B_cur * K_e4, -1).T)
+            g_ret_acc += float((g_sim.argmax(dim=-1) == torch.arange(B_cur * K_e4, device=device)).float().mean().item()) * 100.0
+            t_sim = torch.bmm(g_n, h_n.transpose(1, 2))
+            t_ret_acc += float((t_sim.argmax(dim=-1) == torch.arange(K_e4, device=device).unsqueeze(0)).float().mean().item()) * 100.0
+
+            if len(G_all) < 8:
+                G_all.append(G_f.cpu())
+                stride = 16 if N_cur >= 512 else 1
+                H_all.append(hidden[:, p_len::stride].float().cpu())
+
+            n_batches += 1
+
+    corruptions = {k: float(math.exp(min(v / max(1, n_batches), 20.0))) for k, v in losses.items()}
     return {
-        "mean_waypoint_variance": float(G.var(dim=0).mean().item()),
-        "mean_waypoint_l2_norm": float(torch.norm(G, dim=-1).mean().item()),
-        "mean_off_diagonal_cosine": off_diag_cos,
-        "waypoint_svd_effective_rank": _svd_effective_rank(G),
-        "generator_hidden_effective_rank": _svd_effective_rank(hidden),
+        "num_eval_batches": n_batches,
+        "mean_waypoint_variance": float(np.mean(var_list)),
+        "mean_waypoint_l2_norm": float(np.mean(l2_list)),
+        "mean_off_diagonal_cosine": float(np.mean(cos_all)),
+        "waypoint_svd_effective_rank": _svd_effective_rank(torch.cat(G_all, dim=0)),
+        "generator_hidden_effective_rank": _svd_effective_rank(torch.cat(H_all, dim=0)),
+        "global_retrieval_top1_pct": g_ret_acc / max(1, n_batches),
+        "in_seq_temporal_top1_pct": t_ret_acc / max(1, n_batches),
         "zero_shot_corruption_ppl": corruptions,
     }
 
@@ -618,6 +699,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--offline_embedder", action="store_true")
     parser.add_argument("--smoke_test", action="store_true", help="Run fast offline verification on tiny models")
+    parser.add_argument("--e4_only", action="store_true", help="Only update E4_diagnostics in out_json using real test split")
+    parser.add_argument("--dataset", type=str, default="openwebtext-10")
+    parser.add_argument("--max_tokens", type=int, default=300_000_000)
+    parser.add_argument("--e4_seq_len", type=int, default=1024)
+    parser.add_argument("--e4_prompt_len", type=int, default=128)
     parser.add_argument("--out_json", type=str, default="icml_eval_results.json")
     parser.add_argument("--out_details", type=str, default="icml_eval_detailed.json")
     args = parser.parse_args()
@@ -645,6 +731,42 @@ def main():
         milestones = sorted(set([m for m in [128, 256, 512, 1024, 2048] if m <= max(gen_lengths)]))
         offline_emb = args.offline_embedder
 
+    if args.e4_only:
+        e4_args = argparse.Namespace(**vars(args))
+        if not args.smoke_test:
+            e4_args.ckpt_24l = None
+            e4_args.ckpt_12l = None
+            e4_args.ckpt_12l_wide = None
+        models_dict = load_or_build_models(e4_args, tokenizer.vocab_size, device)
+        assert "12L_tgl" in models_dict, "Provide --ckpt_tgl (or --smoke_test) for --e4_only."
+        tgl_m = models_dict["12L_tgl"]
+        assert isinstance(tgl_m, TGLModern)
+
+        e4_loader = None
+        e4_seq_len = 128 if args.smoke_test else args.e4_seq_len
+        e4_prompt_len = 32 if args.smoke_test else args.e4_prompt_len
+        if not args.smoke_test:
+            from torch.utils.data import DataLoader
+            from dataset import get_dataset_and_tokenizer
+
+            _, _, test_ds, _ = get_dataset_and_tokenizer(
+                dataset_name=args.dataset, max_seq_len=e4_seq_len, return_test=True, max_tokens=args.max_tokens
+            )
+            e4_loader = DataLoader(test_ds, batch_size=8, shuffle=False)
+
+        e4 = run_e4_diagnostics(tgl_m, tokenizer, device, seq_len=e4_seq_len, prompt_len=e4_prompt_len, test_loader=e4_loader)
+        existing: Dict[str, Any] = {}
+        if os.path.exists(args.out_json):
+            with open(args.out_json, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+        existing["E4_diagnostics"] = e4
+        tmp_json = args.out_json + ".tmp"
+        with open(tmp_json, "w", encoding="utf-8") as f:
+            json.dump(existing, f, indent=4)
+        os.replace(tmp_json, args.out_json)
+        print("Updated E4_diagnostics in", args.out_json, "->", json.dumps(e4, indent=2))
+        return
+
     embedder = Embedder(offline=offline_emb)
     models_dict = load_or_build_models(args, tokenizer.vocab_size, device)
     assert len(models_dict) > 0, "No models loaded. Pass checkpoint paths or --smoke_test."
@@ -656,11 +778,27 @@ def main():
 
     e3 = {}
     e4 = {}
+    steering_samples: List[Dict[str, Any]] = []
     if "12L_tgl" in models_dict:
         tgl_m = models_dict["12L_tgl"]
         assert isinstance(tgl_m, TGLModern)
         e3 = run_e3_steering_and_probing(tgl_m, tokenizer, embedder, device, num_pairs, seed=args.seed)
-        e4 = run_e4_diagnostics(tgl_m, tokenizer, device)
+        steering_samples = e3.pop("steering_samples", [])
+        e4_loader = None
+        e4_seq_len = 128 if args.smoke_test else args.e4_seq_len
+        e4_prompt_len = 32 if args.smoke_test else args.e4_prompt_len
+        if not args.smoke_test:
+            try:
+                from torch.utils.data import DataLoader
+                from dataset import get_dataset_and_tokenizer
+
+                _, _, test_ds, _ = get_dataset_and_tokenizer(
+                    dataset_name=args.dataset, max_seq_len=e4_seq_len, return_test=True, max_tokens=args.max_tokens
+                )
+                e4_loader = DataLoader(test_ds, batch_size=8, shuffle=False)
+            except Exception as exc:
+                print(f"[E4] Falling back to prompt diagnostics ({exc})")
+        e4 = run_e4_diagnostics(tgl_m, tokenizer, device, seq_len=e4_seq_len, prompt_len=e4_prompt_len, test_loader=e4_loader)
 
     results = {
         "metadata": {
@@ -678,7 +816,7 @@ def main():
     with open(args.out_json, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=4)
     with open(args.out_details, "w", encoding="utf-8") as f:
-        json.dump({"samples": e2_full["samples"]}, f, indent=4)
+        json.dump({"samples": e2_full["samples"], "steering_samples": steering_samples}, f, indent=4)
 
     print(f"Saved ICML evaluation summary to {args.out_json} in {results['metadata']['elapsed_sec']:.2f}s")
 
