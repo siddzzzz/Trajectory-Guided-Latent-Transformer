@@ -137,12 +137,16 @@ class TestICMLPipeline(unittest.TestCase):
 
         tgl = TGLModern(vocab_size=vocab, d_model=d, num_heads=h, d_ff=ff, num_layers=4, K=4, planner_layers=2)
         tgl.eval()
-        # Non-zero FiLM weights so modulation actually matters during KV equivalence test
+        # Non-zero FiLM & gate weights so modulation + gating actually matter during KV equivalence test
         with torch.no_grad():
             for blk in tgl.generator.layers:
                 if blk.use_film:
                     blk.film_1.weight.normal_(0, 0.05)
                     blk.film_2.weight.normal_(0, 0.05)
+                    blk.film_gate_1.weight.normal_(0, 0.2)
+                    blk.film_gate_1.bias.normal_(0, 0.2)
+                    blk.film_gate_2.weight.normal_(0, 0.2)
+                    blk.film_gate_2.bias.normal_(0, 0.2)
             g_seq = torch.randn(2, 20, d)
             full_t, _, _, _ = tgl.generator.forward_with_cache(idx, g_seq=g_seq, use_cache=False)
             l_pre, _, pkv_t, _ = tgl.generator.forward_with_cache(idx[:, :10], g_seq=g_seq[:, :10, :], use_cache=True)
@@ -205,6 +209,65 @@ class TestICMLPipeline(unittest.TestCase):
         m_ema.update_ema(decay=0.5)
         self.assertGreater((m_ema.generator_ema.layers[0].attn.W_Q.weight - w_before).abs().sum().item(), 0.0)
 
+    def test_multi_window_prompt_drop_and_eval_fairness(self):
+        from torch.utils.data import DataLoader, TensorDataset
+        from train import evaluate_model
+
+        vocab, d, h, ff, layers = 100, 64, 4, 128, 4
+        idx = torch.randint(0, vocab, (4, 64))
+        targets = torch.randint(0, vocab, (4, 64))
+
+        m = TGLModern(
+            vocab, d, h, ff, layers, max_seq_len=64, K=4, planner_layers=2,
+            symbiosis_mode="uncond_sg", prompt_attn_drop_p=0.5, train_windows=2, dropout=0.0,
+        )
+        m.train()
+        m.zero_grad()
+        logits, G, b_logits, l_txt, l_fore, l_bnd = m(idx, prompt_len=16, targets=targets)
+        self.assertEqual(G.shape, (4, 4, d))
+        self.assertTrue(torch.isfinite(l_txt))
+        self.assertTrue(torch.isfinite(l_fore))
+        self.assertTrue(torch.isfinite(l_bnd))
+
+        # Dual-Scale InfoNCE in uncond_sg must send ZERO grad to generator
+        l_fore.backward()
+        gen_grad_norm = sum(p.grad.abs().sum().item() for p in m.generator.parameters() if p.grad is not None)
+        plan_grad_norm = sum(p.grad.abs().sum().item() for p in m.planner.parameters() if p.grad is not None)
+        self.assertEqual(gen_grad_norm, 0.0)
+        self.assertGreater(plan_grad_norm, 0.0)
+
+        # Full joint loss step stays finite across all trainable parameters
+        m.zero_grad()
+        _, _, _, l_txt2, l_fore2, l_bnd2 = m(idx, prompt_len=16, targets=targets)
+        (l_txt2 + 0.5 * l_fore2 + 0.05 * l_bnd2).backward()
+        for p in m.parameters():
+            if p.grad is not None:
+                self.assertTrue(torch.isfinite(p.grad).all())
+
+        # Eval mode must be deterministic regardless of prompt_attn_drop_p
+        m.eval()
+        with torch.no_grad():
+            l_ev1, _, _, lt1, lf1, _ = m(idx, prompt_len=16, targets=targets)
+            l_ev2, _, _, lt2, lf2, _ = m(idx, prompt_len=16, targets=targets)
+            self.assertEqual((l_ev1 - l_ev2).abs().max().item(), 0.0)
+            self.assertAlmostEqual(float(lt1.item()), float(lt2.item()), places=6)
+            self.assertAlmostEqual(float(lf1.item()), float(lf2.item()), places=6)
+
+        # evaluate_model must compute continuation-only perplexity AND full_perplexity for baseline_modern
+        base = ModernBaselineLM(vocab_size=vocab, d_model=d, num_heads=h, d_ff=ff, num_layers=2, max_seq_len=64)
+        base.eval()
+        dl = DataLoader(TensorDataset(idx, targets), batch_size=4)
+        ev = evaluate_model(base, dl, torch.device("cpu"), "baseline_modern", prompt_len=16)
+        self.assertIn("perplexity", ev)
+        self.assertIn("full_perplexity", ev)
+        with torch.no_grad():
+            logits_b, _ = base(idx, targets=targets)
+            expected_ce = torch.nn.functional.cross_entropy(
+                logits_b[:, 15:, :].reshape(-1, vocab), targets[:, 15:].reshape(-1), ignore_index=-1
+            )
+            expected_ppl = math.exp(float(expected_ce.item()))
+        self.assertAlmostEqual(ev["perplexity"], expected_ppl, places=4)
+
     def test_multi_window_generation_and_controlled_intervention(self):
         vocab, d, h, ff, layers = 100, 64, 4, 128, 4
         m = TGLModern(vocab, d, h, ff, layers, max_seq_len=256, K=4, planner_layers=2, dropout=0.0)
@@ -241,7 +304,7 @@ class TestICMLPipeline(unittest.TestCase):
 
     def test_pretrained_llm_adapter_offline(self):
         from transformers import Qwen2Config, Qwen2ForCausalLM
-        from models.llm_tgl_adapter import PretrainedLLMTGLAdapter
+        from models.llm_tgl_adapter import PretrainedLLMTGLAdapter, _resolve_transformer_core
 
         cfg = Qwen2Config(
             vocab_size=128,
@@ -253,6 +316,21 @@ class TestICMLPipeline(unittest.TestCase):
             max_position_embeddings=256,
         )
         base_llm = Qwen2ForCausalLM(cfg)
+
+        # Verify nested PEFT-style wrapper unwrapping
+        class _InnerMock(torch.nn.Module):
+            def __init__(self, m):
+                super().__init__()
+                self.model = m
+
+        class _PeftMock(torch.nn.Module):
+            def __init__(self, m):
+                super().__init__()
+                self.base_model = _InnerMock(m)
+
+        _, _, resolved_layers, _ = _resolve_transformer_core(_PeftMock(base_llm))
+        self.assertIs(resolved_layers, base_llm.model.layers)
+
         adapter = PretrainedLLMTGLAdapter(
             base_model_name="offline-qwen2-tiny",
             K=4,
@@ -277,6 +355,25 @@ class TestICMLPipeline(unittest.TestCase):
         out, tel = adapter.generate(idx[:, :8], max_new_tokens=20, boundary_mode="fixed", chunk_size=4, greedy=True)
         self.assertEqual(out.shape, (2, 28))
         self.assertGreaterEqual(tel["num_planner_calls"], 2)
+
+        # Verify disable_tgl baseline mode (Full 28L / Pruned+LoRA apples-to-apples continuation loss)
+        base_only = PretrainedLLMTGLAdapter(
+            base_model_name="offline-qwen2-tiny",
+            K=4,
+            keep_layers=2,
+            freeze_backbone=True,
+            use_lora=False,
+            disable_tgl=True,
+            base_model_override=Qwen2ForCausalLM(cfg),
+        )
+        self.assertFalse(hasattr(base_only, "planner"))
+        base_only.eval()
+        with torch.no_grad():
+            b_logits_o, _, _, b_lt, b_lf, b_lb = base_only(idx, prompt_len=8, targets=idx)
+            exp_ce = torch.nn.functional.cross_entropy(b_logits_o[:, 7:, :].reshape(-1, 128), idx[:, 7:].reshape(-1))
+        self.assertAlmostEqual(float(b_lt.item()), float(exp_ce.item()), places=5)
+        self.assertEqual(float(b_lf.item()), 0.0)
+        self.assertEqual(float(b_lb.item()), 0.0)
 
     def test_cli_train_and_eval_smoke_and_latex_refs(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -321,6 +418,24 @@ class TestICMLPipeline(unittest.TestCase):
                 cwd=root,
             )
             self.assertTrue(os.path.exists(eval_out))
+            import json as _json
+            with open(eval_out, "r", encoding="utf-8") as _f:
+                orig_eval = _json.load(_f)
+            orig_eval["E4_diagnostics"] = {"sentinel": True}
+            with open(eval_out, "w", encoding="utf-8") as _f:
+                _json.dump(orig_eval, _f)
+            subprocess.run(
+                [py, os.path.join(root, "eval_icml_suite.py"), "--e4_only", "--smoke_test", "--out_json", eval_out],
+                check=True,
+                cwd=root,
+            )
+            with open(eval_out, "r", encoding="utf-8") as _f:
+                e4_updated = _json.load(_f)
+            self.assertEqual(e4_updated["E1_efficiency"], orig_eval["E1_efficiency"])
+            self.assertEqual(e4_updated["E2_long_context"], orig_eval["E2_long_context"])
+            self.assertEqual(e4_updated["E3_steering_and_probing"], orig_eval["E3_steering_and_probing"])
+            self.assertIn("zero_shot_corruption_ppl", e4_updated["E4_diagnostics"])
+            subprocess.run([py, os.path.join(root, "train_llm_adapter.py"), "--help"], check=True, cwd=root, capture_output=True)
             subprocess.run(
                 [py, os.path.join(root, "scripts", "generate_icml_figures.py"), "--results", eval_out, "--out_dir", tmpdir],
                 check=True,
@@ -338,6 +453,37 @@ class TestICMLPipeline(unittest.TestCase):
                 check=True,
                 cwd=root,
             )
+
+            # Verify explicit CLI flags override preset defaults cleanly inside tmpdir
+            res_override = subprocess.run(
+                [
+                    py, os.path.join(root, "train.py"),
+                    "--model_type", "tgl_modern",
+                    "--preset", "82M_ablation_tgl",
+                    "--d_model", "64",
+                    "--num_heads", "4",
+                    "--d_ff", "128",
+                    "--num_layers", "2",
+                    "--planner_layers", "1",
+                    "--max_seq_len", "64",
+                    "--K", "4",
+                    "--prompt_len", "16",
+                    "--dataset", "shakespeare",
+                    "--force_char_tokenizer",
+                    "--epochs", "1",
+                    "--max_steps_per_epoch", "1",
+                    "--num_workers", "0",
+                    "--precision", "fp32",
+                    "--checkpoint_dir", os.path.join(tmpdir, "ovr_ckpt"),
+                    "--metrics_file", os.path.join(tmpdir, "ovr_metrics.json"),
+                    "--restart_fresh",
+                ],
+                check=True,
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Applied preset '82M_ablation_tgl' (preserving explicit CLI overrides)", res_override.stdout)
 
         # Verify LaTeX refs & citations in paper/main.tex resolve cleanly (when run from repo root)
         tex_path = os.path.join(root, "paper", "main.tex")
